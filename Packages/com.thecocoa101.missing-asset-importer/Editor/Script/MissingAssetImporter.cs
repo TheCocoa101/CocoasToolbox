@@ -9,8 +9,10 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEditorInternal;
 using UnityEngine;
+using UnityEngine.Serialization;
 
 /// <summary>
 /// Missing Asset Importer — Cocoa's Toolbox
@@ -46,6 +48,14 @@ public class MissingAssetImporter : EditorWindow
     private static readonly Regex ShaderIncludeRegex = new Regex(
         @"^\s*#include\s+\""([^\""]+)\""",
         RegexOptions.Compiled | RegexOptions.Multiline);
+
+    private static readonly Regex YamlDocHeaderRegex = new Regex(
+        @"^---\s+!u!\d+\s+&(-?\d+)\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex YamlPrefabInstanceRefRegex = new Regex(
+        @"m_PrefabInstance:\s*\{\s*fileID:\s*(-?\d+)\s*\}",
+        RegexOptions.Compiled);
 
     private static readonly HashSet<string> BinaryMediaExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
@@ -154,7 +164,9 @@ public class MissingAssetImporter : EditorWindow
     // ─────────────────────────────────────────────────────────
 
     [SerializeField] private string _sourceProjectInput = "";
-    [SerializeField] private GameObject _targetPrefab = null;
+    [FormerlySerializedAs("_targetPrefab")]
+    [SerializeField] private UnityEngine.Object _targetObject = null;
+    [SerializeField] private string _targetAssetPath = "";
 
     [SerializeField] private bool _foldOptions = false;
     [SerializeField] private bool _scanExistingDependencies = true;
@@ -228,6 +240,7 @@ public class MissingAssetImporter : EditorWindow
         {
             _sourceProjectInput = EditorPrefs.GetString(PREF_KEY_SOURCE_PATH, "");
         }
+        RefreshTargetReferenceIfNeeded();
     }
 
     /// <summary>
@@ -357,6 +370,7 @@ public class MissingAssetImporter : EditorWindow
         {
             if (win == null) continue;
             win._lastPackageImported = true;
+            win.RefreshTargetReferenceIfNeeded();
             win.SetStatus(message, type);
         }
     }
@@ -496,21 +510,202 @@ public class MissingAssetImporter : EditorWindow
 
     private void DrawTargetPrefabSection()
     {
+        RefreshTargetReferenceIfNeeded();
+
         EditorGUILayout.LabelField("② Missing になっている Prefab", EditorStyles.boldLabel);
 
         using (new EditorGUI.IndentLevelScope())
         {
-            _targetPrefab = (GameObject)EditorGUILayout.ObjectField(
-                "Target Prefab", _targetPrefab, typeof(GameObject), true);
-
-            if (_targetPrefab == null)
+            using (new EditorGUILayout.VerticalScope())
             {
-                EditorGUILayout.HelpBox(
-                    "Project 内の Prefab アセット（または Scene 上のオブジェクト）をセットして\n" +
-                    "「GET」ボタンを押すと、不足アセットを unitypackage 化してインポート画面を開きます。",
-                    MessageType.None);
+                EditorGUI.BeginChangeCheck();
+                UnityEngine.Object nextObj = EditorGUILayout.ObjectField(
+                    "Target Prefab", _targetObject, typeof(UnityEngine.Object), true);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    TryAssignTargetObject(nextObj);
+                }
+
+                if (_targetObject == null)
+                {
+                    EditorGUILayout.HelpBox(
+                        "Project 内の Prefab アセット（Broken Prefab も開かずにそのまま D&D 可）や\n" +
+                        "Prefab 編集画面 / Scene 上のオブジェクトをセットして「GET」ボタンを押すと、\n" +
+                        "不足アセットを unitypackage 化してインポート画面を開きます。",
+                        MessageType.None);
+                }
+                else if (IsBrokenPrefabAssetObject(_targetObject))
+                {
+                    EditorGUILayout.LabelField(
+                        "⚠ Broken Prefab Asset を認識（開かずに YAML から直接解析します）",
+                        EditorStyles.miniLabel);
+                }
+                else if (_targetObject is GameObject targetGo)
+                {
+                    PrefabStage stage = PrefabStageUtility.GetPrefabStage(targetGo);
+                    if (stage != null && !string.IsNullOrEmpty(stage.assetPath))
+                    {
+                        EditorGUILayout.LabelField(
+                            $"✓ Prefab 編集画面の元アセットを認識: {stage.assetPath}",
+                            EditorStyles.miniLabel);
+                    }
+                }
+            }
+
+            Rect dropRect = GUILayoutUtility.GetLastRect();
+            HandleTargetDragAndDrop(dropRect);
+        }
+    }
+
+    private void RefreshTargetReferenceIfNeeded()
+    {
+        if (_targetObject != null)
+        {
+            if (string.IsNullOrEmpty(_targetAssetPath))
+            {
+                string currentPath = AssetDatabase.GetAssetPath(_targetObject);
+                if (!string.IsNullOrEmpty(currentPath))
+                    _targetAssetPath = currentPath;
+            }
+            return;
+        }
+
+        if (string.IsNullOrEmpty(_targetAssetPath))
+            return;
+
+        try
+        {
+            string full = Path.GetFullPath(_targetAssetPath);
+            if (File.Exists(full))
+            {
+                _targetObject = AssetDatabase.LoadMainAssetAtPath(_targetAssetPath);
+            }
+            else
+            {
+                _targetAssetPath = "";
             }
         }
+        catch
+        {
+            _targetAssetPath = "";
+        }
+    }
+
+    private void HandleTargetDragAndDrop(Rect dropRect)
+    {
+        Event evt = Event.current;
+        if (evt == null) return;
+        if (evt.type != EventType.DragUpdated && evt.type != EventType.DragPerform)
+            return;
+        if (!dropRect.Contains(evt.mousePosition))
+            return;
+
+        UnityEngine.Object validCandidate = null;
+        if (DragAndDrop.objectReferences != null)
+        {
+            foreach (UnityEngine.Object obj in DragAndDrop.objectReferences)
+            {
+                if (obj != null && TryResolveAssignableTarget(obj, out UnityEngine.Object resolved, out _, out _))
+                {
+                    validCandidate = resolved;
+                    break;
+                }
+            }
+        }
+
+        if (validCandidate == null && DragAndDrop.paths != null)
+        {
+            foreach (string p in DragAndDrop.paths)
+            {
+                if (string.IsNullOrEmpty(p)) continue;
+                UnityEngine.Object loaded = AssetDatabase.LoadMainAssetAtPath(p);
+                if (loaded != null && TryResolveAssignableTarget(loaded, out UnityEngine.Object resolved, out _, out _))
+                {
+                    validCandidate = resolved;
+                    break;
+                }
+            }
+        }
+
+        if (validCandidate != null)
+        {
+            DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
+            if (evt.type == EventType.DragPerform)
+            {
+                DragAndDrop.AcceptDrag();
+                TryAssignTargetObject(validCandidate);
+            }
+            evt.Use();
+        }
+        else
+        {
+            DragAndDrop.visualMode = DragAndDropVisualMode.Rejected;
+            evt.Use();
+        }
+    }
+
+    private void TryAssignTargetObject(UnityEngine.Object candidate)
+    {
+        if (TryResolveAssignableTarget(candidate, out UnityEngine.Object resolvedObj, out string resolvedPath, out string rejectReason))
+        {
+            _targetObject = resolvedObj;
+            _targetAssetPath = resolvedPath ?? "";
+        }
+        else if (!string.IsNullOrEmpty(rejectReason))
+        {
+            SetStatus(rejectReason, MessageType.Warning);
+        }
+    }
+
+    private static bool TryResolveAssignableTarget(
+        UnityEngine.Object candidate,
+        out UnityEngine.Object resolvedObj,
+        out string resolvedAssetPath,
+        out string rejectReason)
+    {
+        resolvedObj = null;
+        resolvedAssetPath = "";
+        rejectReason = null;
+
+        if (candidate == null)
+        {
+            return true;
+        }
+
+        if (candidate is Component comp)
+        {
+            candidate = comp.gameObject;
+        }
+
+        string assetPath = AssetDatabase.GetAssetPath(candidate);
+        if (!string.IsNullOrEmpty(assetPath))
+        {
+            if (AssetDatabase.IsValidFolder(assetPath))
+            {
+                rejectReason = "フォルダは指定できません。Prefab（Broken Prefab 含む）やアセット、または Scene 上のオブジェクトを指定してください。";
+                return false;
+            }
+
+            if (!assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+            {
+                rejectReason = "Assets フォルダ内のアセットを指定してください。";
+                return false;
+            }
+
+            resolvedObj = candidate;
+            resolvedAssetPath = assetPath;
+            return true;
+        }
+
+        if (candidate is GameObject)
+        {
+            resolvedObj = candidate;
+            resolvedAssetPath = "";
+            return true;
+        }
+
+        rejectReason = "Prefab・アセット、または Scene / Prefab 編集画面上の GameObject を指定してください。";
+        return false;
     }
 
     private void DrawOptionsSection()
@@ -572,7 +767,7 @@ public class MissingAssetImporter : EditorWindow
     private bool DrawGetButtonSection()
     {
         bool validSource = TryValidateSourceProject(_sourceProjectInput, out _, out _, out _);
-        bool canGet = validSource && _targetPrefab != null && !EditorApplication.isCompiling;
+        bool canGet = validSource && _targetObject != null && !EditorApplication.isCompiling;
 
         bool clicked = false;
         using (new EditorGUI.DisabledScope(!canGet))
@@ -746,13 +941,15 @@ public class MissingAssetImporter : EditorWindow
         _lastGeneratedPackagePath = "";
         _lastPackageImported = false;
 
+        RefreshTargetReferenceIfNeeded();
+
         if (!TryValidateSourceProject(_sourceProjectInput, out string srcProjectRoot, out string srcAssetsRoot, out string err))
         {
             SetStatus(err, MessageType.Warning);
             return;
         }
 
-        if (_targetPrefab == null)
+        if (_targetObject == null)
         {
             SetStatus("Target Prefab がセットされていません。", MessageType.Warning);
             return;
@@ -783,7 +980,7 @@ public class MissingAssetImporter : EditorWindow
 
             // 2. 現在プロジェクトの Target Prefab から Missing GUID を収集
             CollectMissingFromTarget(
-                _targetPrefab,
+                _targetObject,
                 _scanExistingDependencies,
                 index,
                 out Dictionary<string, HashSet<string>> missingGuidReferrers,
@@ -1191,8 +1388,56 @@ public class MissingAssetImporter : EditorWindow
     //  Step 2: Target Prefab から Missing GUID を収集
     // ─────────────────────────────────────────────────────────
 
+    private static bool IsBrokenPrefabAssetObject(UnityEngine.Object obj)
+    {
+        if (obj == null) return false;
+
+#if UNITY_2022_2_OR_NEWER
+        if (obj is BrokenPrefabAsset) return true;
+#endif
+
+        if (obj is DefaultAsset)
+        {
+            string path = AssetDatabase.GetAssetPath(obj);
+            if (!string.IsNullOrEmpty(path) && path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsBrokenPrefabAssetAtPath(string assetPath)
+    {
+        if (string.IsNullOrEmpty(assetPath) || !assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        UnityEngine.Object mainAsset = AssetDatabase.LoadMainAssetAtPath(assetPath);
+        return IsBrokenPrefabAssetObject(mainAsset);
+    }
+
+    private static bool IsPlaceholderOrMissingName(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+        return name.StartsWith("Placeholder for referenced GameObject", StringComparison.OrdinalIgnoreCase) ||
+               name.IndexOf("Missing Prefab", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static void EnqueuePrefabAssetPathIfUnderAssets(
+        string assetPath,
+        HashSet<string> rootTargetAssetPaths,
+        HashSet<string> visitedAssets,
+        Queue<string> assetQueue)
+    {
+        if (string.IsNullOrEmpty(assetPath) || !assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        rootTargetAssetPaths.Add(assetPath);
+        if (visitedAssets.Add(assetPath))
+            assetQueue.Enqueue(assetPath);
+    }
+
     private static void CollectMissingFromTarget(
-        GameObject targetGo,
+        UnityEngine.Object targetObj,
         bool scanExistingDeps,
         SourceProjectIndex sourceIndex,
         out Dictionary<string, HashSet<string>> missingGuidReferrers,
@@ -1203,23 +1448,42 @@ public class MissingAssetImporter : EditorWindow
         missingGuidContext = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         rootTargetAssetPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        if (targetObj == null) return;
+
         var assetQueue = new Queue<string>();
         var visitedAssets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (EditorUtility.IsPersistent(targetGo))
+        string targetAssetPath = AssetDatabase.GetAssetPath(targetObj);
+        if (!string.IsNullOrEmpty(targetAssetPath))
         {
-            // Project 内の Prefab アセットが指定された場合
-            string prefabPath = AssetDatabase.GetAssetPath(targetGo);
-            if (!string.IsNullOrEmpty(prefabPath))
+            // Project 内のアセット（Prefab / BrokenPrefabAsset / その他アセット）が指定された場合
+            if (targetAssetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
             {
-                rootTargetAssetPaths.Add(prefabPath);
-                if (visitedAssets.Add(prefabPath))
-                    assetQueue.Enqueue(prefabPath);
+                rootTargetAssetPaths.Add(targetAssetPath);
+                if (visitedAssets.Add(targetAssetPath))
+                    assetQueue.Enqueue(targetAssetPath);
+            }
 
+#if UNITY_2022_2_OR_NEWER
+            if (targetObj is BrokenPrefabAsset broken)
+            {
+                var visitedParents = new HashSet<UnityEngine.Object>();
+                UnityEngine.Object parentObj = broken.brokenPrefabParent;
+                while (parentObj != null && visitedParents.Add(parentObj))
+                {
+                    string parentPath = AssetDatabase.GetAssetPath(parentObj);
+                    EnqueuePrefabAssetPathIfUnderAssets(parentPath, rootTargetAssetPaths, visitedAssets, assetQueue);
+                    parentObj = parentObj is BrokenPrefabAsset nextBroken ? nextBroken.brokenPrefabParent : null;
+                }
+            }
+#endif
+
+            if (targetObj is GameObject persistentGo)
+            {
                 // ルート Prefab は SerializedObject でも走査して分かりやすいコンポーネント名を記録
                 CollectSerializedObjectReferencesFromHierarchy(
-                    targetGo,
-                    prefabPath,
+                    persistentGo,
+                    targetAssetPath,
                     scanExistingDeps,
                     assetQueue,
                     visitedAssets,
@@ -1227,34 +1491,106 @@ public class MissingAssetImporter : EditorWindow
                     missingGuidContext);
             }
         }
-        else
+        else if (targetObj is GameObject targetGo)
         {
+            // Prefab Stage（Prefab 編集画面を開いた状態）の GameObject なら元の .prefab アセットパスを取得
+            PrefabStage prefabStage = PrefabStageUtility.GetPrefabStage(targetGo);
+            string stageAssetPath = prefabStage != null ? prefabStage.assetPath : null;
+            EnqueuePrefabAssetPathIfUnderAssets(stageAssetPath, rootTargetAssetPaths, visitedAssets, assetQueue);
+
             // Scene 上の GameObject / Prefab インスタンスが指定された場合
             string nearestPrefabPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(targetGo);
-            if (!string.IsNullOrEmpty(nearestPrefabPath) && nearestPrefabPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
-            {
-                rootTargetAssetPaths.Add(nearestPrefabPath);
-                if (visitedAssets.Add(nearestPrefabPath))
-                    assetQueue.Enqueue(nearestPrefabPath);
-            }
+            EnqueuePrefabAssetPathIfUnderAssets(nearestPrefabPath, rootTargetAssetPaths, visitedAssets, assetQueue);
 
-            // 子階層に含まれる別 Nested Prefab のソースアセットもキューへ追加
+            string ownerLabel = !string.IsNullOrEmpty(stageAssetPath)
+                ? stageAssetPath
+                : (!string.IsNullOrEmpty(nearestPrefabPath) ? nearestPrefabPath : targetGo.name);
+
+            var inspectedHandles = new HashSet<UnityEngine.Object>();
+            var sceneFallbackFileIds = new HashSet<ulong>();
+
+            // 子階層に含まれる別 Nested Prefab や Broken / Placeholder インスタンスも走査
             foreach (Transform t in targetGo.GetComponentsInChildren<Transform>(true))
             {
                 if (t == null) continue;
-                string subPrefabPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(t.gameObject);
-                if (!string.IsNullOrEmpty(subPrefabPath) && subPrefabPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+
+                EnqueuePrefabAssetPathIfUnderAssets(
+                    PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(t.gameObject),
+                    rootTargetAssetPaths, visitedAssets, assetQueue);
+                GameObject correspondingSrc = PrefabUtility.GetCorrespondingObjectFromSource(t.gameObject);
+                if (correspondingSrc != null)
                 {
-                    rootTargetAssetPaths.Add(subPrefabPath);
-                    if (visitedAssets.Add(subPrefabPath))
-                        assetQueue.Enqueue(subPrefabPath);
+                    EnqueuePrefabAssetPathIfUnderAssets(
+                        AssetDatabase.GetAssetPath(correspondingSrc),
+                        rootTargetAssetPaths, visitedAssets, assetQueue);
+                }
+
+                UnityEngine.Object prefabHandle = PrefabUtility.GetPrefabInstanceHandle(t.gameObject);
+                if (prefabHandle != null)
+                {
+                    if (inspectedHandles.Add(prefabHandle))
+                    {
+                        InspectPrefabInstanceHandle(
+                            prefabHandle,
+                            ownerLabel,
+                            t.name,
+                            scanExistingDeps,
+                            assetQueue,
+                            visitedAssets,
+                            rootTargetAssetPaths,
+                            missingGuidReferrers,
+                            missingGuidContext);
+                    }
+
+                    if (prefabStage == null &&
+                        (PrefabUtility.IsPrefabAssetMissing(t.gameObject) || IsPlaceholderOrMissingName(t.name)))
+                    {
+                        ulong handleId = GlobalObjectId.GetGlobalObjectIdSlow(prefabHandle).targetObjectId;
+                        if (handleId != 0)
+                            sceneFallbackFileIds.Add(handleId);
+                    }
+                }
+
+                InspectGameObjectPrefabMetadata(
+                    t.gameObject,
+                    ownerLabel,
+                    scanExistingDeps,
+                    inspectedHandles,
+                    assetQueue,
+                    visitedAssets,
+                    rootTargetAssetPaths,
+                    missingGuidReferrers,
+                    missingGuidContext);
+
+                if (prefabStage == null &&
+                    (PrefabUtility.IsPrefabAssetMissing(t.gameObject) || IsPlaceholderOrMissingName(t.name)))
+                {
+                    ulong goId = GlobalObjectId.GetGlobalObjectIdSlow(t.gameObject).targetObjectId;
+                    if (goId != 0)
+                        sceneFallbackFileIds.Add(goId);
                 }
             }
 
-            // Scene 上のオーバーライドや Unpack 済みオブジェクトを SerializedObject で走査
+            if (prefabStage == null &&
+                sceneFallbackFileIds.Count > 0 &&
+                targetGo.scene.IsValid() &&
+                !string.IsNullOrEmpty(targetGo.scene.path))
+            {
+                ScanSceneYamlBlocksForObjectIds(
+                    targetGo.scene.path,
+                    sceneFallbackFileIds,
+                    scanExistingDeps,
+                    assetQueue,
+                    visitedAssets,
+                    rootTargetAssetPaths,
+                    missingGuidReferrers,
+                    missingGuidContext);
+            }
+
+            // Scene 上 / Prefab Stage 上のオーバーライドや Unpack 済みオブジェクトを SerializedObject で走査
             CollectSerializedObjectReferencesFromHierarchy(
                 targetGo,
-                nearestPrefabPath ?? targetGo.name,
+                ownerLabel,
                 scanExistingDeps,
                 assetQueue,
                 visitedAssets,
@@ -1274,6 +1610,312 @@ public class MissingAssetImporter : EditorWindow
                 visitedAssets,
                 missingGuidReferrers,
                 missingGuidContext);
+        }
+    }
+
+    private static void InspectPrefabInstanceHandle(
+        UnityEngine.Object prefabHandle,
+        string ownerAssetOrName,
+        string goName,
+        bool scanExistingDeps,
+        Queue<string> assetQueue,
+        HashSet<string> visitedAssets,
+        HashSet<string> rootTargetAssetPaths,
+        Dictionary<string, HashSet<string>> missingGuidReferrers,
+        Dictionary<string, string> missingGuidContext)
+    {
+        if (prefabHandle == null) return;
+
+        SerializedObject so;
+        try
+        {
+            so = new SerializedObject(prefabHandle);
+        }
+        catch
+        {
+            return;
+        }
+
+        SerializedProperty sourceProp = so.FindProperty("m_SourcePrefab");
+        if (sourceProp != null && sourceProp.propertyType == SerializedPropertyType.ObjectReference)
+        {
+            UnityEngine.Object refVal = sourceProp.objectReferenceValue;
+            int instId = sourceProp.objectReferenceInstanceIDValue;
+
+            if (refVal == null && instId != 0)
+            {
+                if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instId, out string guid, out long _))
+                {
+                    guid = guid.ToLowerInvariant();
+                    if (!IsBuiltInOrEmptyGuid(guid) && !ExistsInCurrentProject(guid, out _))
+                    {
+                        RecordMissingGuid(
+                            guid,
+                            ownerAssetOrName,
+                            $"{goName} (PrefabInstance.m_SourcePrefab)",
+                            missingGuidReferrers,
+                            missingGuidContext);
+                    }
+                }
+            }
+            else if (refVal != null)
+            {
+                string srcPath = AssetDatabase.GetAssetPath(refVal);
+                EnqueuePrefabAssetPathIfUnderAssets(srcPath, rootTargetAssetPaths, visitedAssets, assetQueue);
+            }
+        }
+
+        InspectUnityObjectViaSerializedObject(
+            prefabHandle,
+            ownerAssetOrName,
+            $"{goName} (PrefabInstance)",
+            scanExistingDeps,
+            assetQueue,
+            visitedAssets,
+            missingGuidReferrers,
+            missingGuidContext);
+    }
+
+    private static void InspectGameObjectPrefabMetadata(
+        GameObject go,
+        string ownerAssetOrName,
+        bool scanExistingDeps,
+        HashSet<UnityEngine.Object> inspectedHandles,
+        Queue<string> assetQueue,
+        HashSet<string> visitedAssets,
+        HashSet<string> rootTargetAssetPaths,
+        Dictionary<string, HashSet<string>> missingGuidReferrers,
+        Dictionary<string, string> missingGuidContext)
+    {
+        if (go == null) return;
+
+        SerializedObject so;
+        try
+        {
+            so = new SerializedObject(go);
+        }
+        catch
+        {
+            return;
+        }
+
+        SerializedProperty prefabInstProp = so.FindProperty("m_PrefabInstance");
+        if (prefabInstProp != null && prefabInstProp.propertyType == SerializedPropertyType.ObjectReference)
+        {
+            UnityEngine.Object handle = prefabInstProp.objectReferenceValue;
+            if (handle != null && inspectedHandles.Add(handle))
+            {
+                InspectPrefabInstanceHandle(
+                    handle,
+                    ownerAssetOrName,
+                    go.name,
+                    scanExistingDeps,
+                    assetQueue,
+                    visitedAssets,
+                    rootTargetAssetPaths,
+                    missingGuidReferrers,
+                    missingGuidContext);
+            }
+        }
+
+        string[] propNames = { "m_CorrespondingSourceObject", "m_PrefabInstance", "m_PrefabAsset" };
+        foreach (string propName in propNames)
+        {
+            SerializedProperty prop = so.FindProperty(propName);
+            if (prop == null || prop.propertyType != SerializedPropertyType.ObjectReference)
+                continue;
+
+            UnityEngine.Object refVal = prop.objectReferenceValue;
+            int instId = prop.objectReferenceInstanceIDValue;
+
+            if (refVal == null && instId != 0)
+            {
+                if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instId, out string guid, out long _))
+                {
+                    guid = guid.ToLowerInvariant();
+                    if (!IsBuiltInOrEmptyGuid(guid) && !ExistsInCurrentProject(guid, out _))
+                    {
+                        RecordMissingGuid(
+                            guid,
+                            ownerAssetOrName,
+                            $"{go.name}.{propName}",
+                            missingGuidReferrers,
+                            missingGuidContext);
+                    }
+                }
+            }
+            else if (refVal != null)
+            {
+                string depPath = AssetDatabase.GetAssetPath(refVal);
+                if (!string.IsNullOrEmpty(depPath) &&
+                    depPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
+                    (scanExistingDeps || IsBrokenPrefabAssetObject(refVal)))
+                {
+                    if (depPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                        rootTargetAssetPaths.Add(depPath);
+                    if (visitedAssets.Add(depPath))
+                        assetQueue.Enqueue(depPath);
+                }
+            }
+        }
+    }
+
+    private static bool TryParseYamlFileId(string raw, out ulong id)
+    {
+        if (ulong.TryParse(raw, out id))
+            return true;
+
+        if (long.TryParse(raw, out long signedId))
+        {
+            id = unchecked((ulong)signedId);
+            return true;
+        }
+
+        id = 0;
+        return false;
+    }
+
+    private static void ScanSceneYamlBlocksForObjectIds(
+        string sceneAssetPath,
+        HashSet<ulong> targetFileIds,
+        bool scanExistingDeps,
+        Queue<string> assetQueue,
+        HashSet<string> visitedAssets,
+        HashSet<string> rootTargetAssetPaths,
+        Dictionary<string, HashSet<string>> missingGuidReferrers,
+        Dictionary<string, string> missingGuidContext)
+    {
+        if (string.IsNullOrEmpty(sceneAssetPath) || targetFileIds == null || targetFileIds.Count == 0)
+            return;
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(sceneAssetPath);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (!File.Exists(fullPath) || !IsYamlOrJsonGuidAsset(fullPath, ".unity"))
+            return;
+
+        string selfGuid = AssetDatabase.AssetPathToGUID(sceneAssetPath);
+        string contextLabel = $"{Path.GetFileName(sceneAssetPath)} (Missing/Placeholder Prefab)";
+        var extraPrefabInstanceIds = new HashSet<ulong>();
+
+        try
+        {
+            ScanSceneYamlPass(
+                fullPath,
+                selfGuid,
+                contextLabel,
+                targetFileIds,
+                extraPrefabInstanceIds,
+                scanExistingDeps,
+                assetQueue,
+                visitedAssets,
+                rootTargetAssetPaths,
+                missingGuidReferrers,
+                missingGuidContext);
+
+            if (extraPrefabInstanceIds.Count > 0)
+            {
+                ScanSceneYamlPass(
+                    fullPath,
+                    selfGuid,
+                    contextLabel,
+                    extraPrefabInstanceIds,
+                    null,
+                    scanExistingDeps,
+                    assetQueue,
+                    visitedAssets,
+                    rootTargetAssetPaths,
+                    missingGuidReferrers,
+                    missingGuidContext);
+            }
+        }
+        catch
+        {
+            // シーン YAML 読み取り失敗時はスキップ
+        }
+    }
+
+    private static void ScanSceneYamlPass(
+        string fullPath,
+        string selfGuid,
+        string contextLabel,
+        HashSet<ulong> matchBlockIds,
+        HashSet<ulong> collectPrefabInstanceIds,
+        bool scanExistingDeps,
+        Queue<string> assetQueue,
+        HashSet<string> visitedAssets,
+        HashSet<string> rootTargetAssetPaths,
+        Dictionary<string, HashSet<string>> missingGuidReferrers,
+        Dictionary<string, string> missingGuidContext)
+    {
+        using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var sr = new StreamReader(fs, Encoding.UTF8, true))
+        {
+            bool inTargetBlock = false;
+            string line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                if (line.StartsWith("---", StringComparison.Ordinal))
+                {
+                    Match headerMatch = YamlDocHeaderRegex.Match(line);
+                    if (headerMatch.Success && TryParseYamlFileId(headerMatch.Groups[1].Value, out ulong blockId))
+                    {
+                        inTargetBlock = matchBlockIds.Contains(blockId);
+                    }
+                    else
+                    {
+                        inTargetBlock = false;
+                    }
+                    continue;
+                }
+
+                if (!inTargetBlock)
+                    continue;
+
+                if (collectPrefabInstanceIds != null && line.IndexOf("m_PrefabInstance:", StringComparison.Ordinal) >= 0)
+                {
+                    Match pm = YamlPrefabInstanceRefRegex.Match(line);
+                    if (pm.Success && TryParseYamlFileId(pm.Groups[1].Value, out ulong pid) && pid != 0 && !matchBlockIds.Contains(pid))
+                    {
+                        collectPrefabInstanceIds.Add(pid);
+                    }
+                }
+
+                if (line.IndexOf("guid", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    foreach (Match gm in GuidRegex.Matches(line))
+                    {
+                        string guid = gm.Groups[1].Value.ToLowerInvariant();
+                        if (IsBuiltInOrEmptyGuid(guid)) continue;
+                        if (!string.IsNullOrEmpty(selfGuid) && string.Equals(guid, selfGuid, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (ExistsInCurrentProject(guid, out string existingPath))
+                        {
+                            if (!string.IsNullOrEmpty(existingPath) &&
+                                existingPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
+                                (scanExistingDeps || IsBrokenPrefabAssetAtPath(existingPath)))
+                            {
+                                if (existingPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                                    rootTargetAssetPaths.Add(existingPath);
+                                if (visitedAssets.Add(existingPath))
+                                    assetQueue.Enqueue(existingPath);
+                            }
+                        }
+                        else
+                        {
+                            RecordMissingGuid(guid, "", contextLabel, missingGuidReferrers, missingGuidContext);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1585,9 +2227,9 @@ public class MissingAssetImporter : EditorWindow
 
             if (ExistsInCurrentProject(guid, out string existingPath))
             {
-                if (scanExistingDeps &&
-                    !string.IsNullOrEmpty(existingPath) &&
+                if (!string.IsNullOrEmpty(existingPath) &&
                     existingPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
+                    (scanExistingDeps || IsBrokenPrefabAssetAtPath(existingPath)) &&
                     visitedAssets.Add(existingPath))
                 {
                     assetQueue.Enqueue(existingPath);
@@ -1975,7 +2617,10 @@ public class MissingAssetImporter : EditorWindow
         string tempPkgDir = Path.Combine(currentProjectRoot, "Temp", "MissingAssetImporter");
         Directory.CreateDirectory(tempPkgDir);
 
-        string safeTargetName = SanitizeFileName(_targetPrefab != null ? _targetPrefab.name : "MissingAssets");
+        string targetDisplayName = _targetObject != null ? _targetObject.name : "";
+        if (string.IsNullOrWhiteSpace(targetDisplayName) && !string.IsNullOrEmpty(_targetAssetPath))
+            targetDisplayName = Path.GetFileNameWithoutExtension(_targetAssetPath);
+        string safeTargetName = SanitizeFileName(targetDisplayName);
         string preferredPath = Path.Combine(tempPkgDir, $"{safeTargetName}_MissingAssets.unitypackage");
         string outputPackagePath = preferredPath;
 
@@ -2355,8 +3000,11 @@ public class MissingAssetImporter : EditorWindow
     private static void ReimportAssetPathsOrdered(IEnumerable<string> paths)
     {
         // 非 Prefab（Material, Controller, FBX 等）を先に、Prefab を後に再インポートして依存解決を確実にする
+        // （.unity シーンファイルは開いているシーンへの意図しない再読込を防ぐため除外）
         var validPaths = paths
-            .Where(p => !string.IsNullOrEmpty(p) && p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+            .Where(p => !string.IsNullOrEmpty(p) &&
+                        p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
+                        !p.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(p => p.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
             .ThenBy(p => p, StringComparer.OrdinalIgnoreCase)
@@ -2369,6 +3017,32 @@ public class MissingAssetImporter : EditorWindow
             {
                 AssetDatabase.ImportAsset(p, ImportAssetOptions.ForceUpdate);
             }
+        }
+
+        // ネストされた Variant チェーン（Base -> Variant）の順序によっては 1 回で解消しきらない場合があるため、
+        // まだ BrokenPrefabAsset のままの .prefab を最大 3 回まで追加再インポートする
+        var remainingBroken = validPaths
+            .Where(p => p.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) &&
+                        File.Exists(Path.GetFullPath(p)) &&
+                        IsBrokenPrefabAssetAtPath(p))
+            .ToList();
+
+        int prevCount = remainingBroken.Count;
+        for (int pass = 0; pass < 3 && remainingBroken.Count > 0; pass++)
+        {
+            foreach (string p in remainingBroken)
+            {
+                AssetDatabase.ImportAsset(p, ImportAssetOptions.ForceUpdate);
+            }
+
+            remainingBroken = remainingBroken
+                .Where(IsBrokenPrefabAssetAtPath)
+                .ToList();
+
+            if (remainingBroken.Count == 0 || remainingBroken.Count >= prevCount)
+                break;
+
+            prevCount = remainingBroken.Count;
         }
     }
 
