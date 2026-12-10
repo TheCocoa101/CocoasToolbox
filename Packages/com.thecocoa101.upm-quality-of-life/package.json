@@ -1,0 +1,27 @@
+{
+  "name": "com.thecocoa101.upm-quality-of-life",
+  "displayName": "UPM Quality of Life",
+  "version": "0.1.1",
+  "unity": "2022.3",
+  "description": "Package Manager にプレビューサムネイル・UPMアイコン・複数行表示・Overview画像・Unity互換性バッジ・パブリッシャー順ソート・一括サイレントインポート・ダウンロードキュー一覧を追加する Editor 専用拡張（Cocoa's Toolbox）",
+  "author": {
+    "name": "TheCocoa101",
+    "url": "https://github.com/TheCocoa101"
+  },
+  "license": "MIT",
+  "licensesUrl": "https://github.com/TheCocoa101/CocoasToolbox/blob/main/Packages/com.thecocoa101.upm-quality-of-life/LICENSE.md",
+  "documentationUrl": "https://github.com/TheCocoa101/CocoasToolbox/blob/main/Packages/com.thecocoa101.upm-quality-of-life/README.md",
+  "changelogUrl": "https://github.com/TheCocoa101/CocoasToolbox/blob/main/Packages/com.thecocoa101.upm-quality-of-life/CHANGELOG.md",
+  "repo": "https://thecocoa101.github.io/CocoasToolbox/index.json",
+  "dependencies": {},
+  "vpmDependencies": {},
+  "keywords": [
+    "Package Manager",
+    "UPM",
+    "Editor",
+    "QOL",
+    "Preview",
+    "Icons",
+    "Cocoa's Toolbox"
+  ]
+}

@@ -52,6 +52,9 @@ VRChatアバター改変やUnity作業を効率化するエディタ拡張ツー
 - **Blendshape Mesh Editor**（`com.thecocoa101.blendshape-mesh-editor` / [README](Packages/com.thecocoa101.blendshape-mesh-editor/README.md)）
   - メニュー: `Tools > Cocoa's Toolbox > Blendshape Mesh Editor` / Hierarchy・SkinnedMeshRenderer 右クリック
   - SkinnedMeshRenderer に対して、SceneView 上で Blender の編集モードのように頂点・辺・面・アイランドを選択してプロポーショナル編集やギズモ・ブラシで変形し、その差分を新しい BlendShape（シェイプキー）として追加した `.mesh` アセットを新規保存します。ボーン変形・スケール・既存 BlendShape 下での逆スキニング計算、同座標頂点の自動結合移動（シーム割れ防止）、X軸ミラー対称編集に対応。
+- **UPM Quality of Life**（`com.thecocoa101.upm-quality-of-life` / [README](Packages/com.thecocoa101.upm-quality-of-life/README.md)）
+  - メニュー: `Tools > Cocoa's Toolbox > UPM Quality of Life`（設定画面） / Package Manager ツールバー `Icons`・`Queue` ボタン
+  - Unity の Package Manager ウィンドウに、プレビューサムネイル・UPM アイコン自動表示、複数行パッケージ名、Overview への 1 枚目画像挿入、Unity バージョン互換性チェック（`○ / △ / ×`）、RP チェック（Incomplete・既定 OFF）、パブリッシャー名ソート、複数選択での一括サイレントインポート、ダウンロード＆インポートキュー一覧を追加する軽量な Editor 専用拡張です。
 
 ### 共通ライブラリ
 - **Hair Mesh Core**（`com.thecocoa101.hair-mesh-core` / [README](Packages/com.thecocoa101.hair-mesh-core/README.md)）

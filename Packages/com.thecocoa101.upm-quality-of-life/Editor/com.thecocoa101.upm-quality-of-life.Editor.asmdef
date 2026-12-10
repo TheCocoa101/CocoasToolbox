@@ -1,0 +1,16 @@
+{
+  "name": "com.thecocoa101.upm-quality-of-life.Editor",
+  "rootNamespace": "PackageManagerQOL",
+  "references": [],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}
