@@ -126,6 +126,11 @@ namespace PackageManagerQOL
         private static readonly Dictionary<Type, VersionTypeAccessors> s_VersionAccessors = new Dictionary<Type, VersionTypeAccessors>();
         private static readonly Dictionary<Type, ProductTypeAccessors> s_ProductAccessors = new Dictionary<Type, ProductTypeAccessors>();
         private static readonly Dictionary<Type, ImageTypeAccessors> s_ImageAccessors = new Dictionary<Type, ImageTypeAccessors>();
+        private static readonly Dictionary<(Type, string, bool), PropertyInfo> s_PropertyLookupCache = new Dictionary<(Type, string, bool), PropertyInfo>();
+        private static readonly Dictionary<(Type, string, bool), FieldInfo> s_FieldLookupCache = new Dictionary<(Type, string, bool), FieldInfo>();
+        private static readonly Dictionary<(Type, string), EventInfo> s_EventLookupCache = new Dictionary<(Type, string), EventInfo>();
+        private static readonly Dictionary<Type, MethodInfo> s_ClosedResolveMethodCache = new Dictionary<Type, MethodInfo>();
+        private static readonly Dictionary<string, FieldInfo> s_ServiceFallbackFieldCache = new Dictionary<string, FieldInfo>(StringComparer.Ordinal);
 
         private static readonly HashSet<string> s_RequestedDetailsIds = new HashSet<string>(StringComparer.Ordinal);
         private static readonly List<EventSubscription> s_Subscriptions = new List<EventSubscription>();
@@ -136,6 +141,7 @@ namespace PackageManagerQOL
         private static bool s_PublisherCacheLoaded;
         private static bool s_PublisherCacheDirty;
         private static bool s_PublisherSaveScheduled;
+        private static bool s_ShutdownHooksRegistered;
 
         [Serializable]
         private sealed class PublisherCacheData
@@ -194,6 +200,13 @@ namespace PackageManagerQOL
         {
             if (s_Initialized) return;
             s_Initialized = true;
+
+            if (!s_ShutdownHooksRegistered)
+            {
+                s_ShutdownHooksRegistered = true;
+                AssemblyReloadEvents.beforeAssemblyReload += OnBeforeShutdown;
+                EditorApplication.quitting += OnBeforeShutdown;
+            }
 
             try
             {
@@ -310,15 +323,20 @@ namespace PackageManagerQOL
 
                 if (PackageItemType != null)
                 {
-                    s_PackageItemPackageProp = PackageItemType.GetProperty("package", AnyInstance);
-                    s_PackageItemTargetVersionProp = PackageItemType.GetProperty("targetVersion", AnyInstance);
-                    s_PackageItemSelectedVersionProp = PackageItemType.GetProperty("selectedVersion", AnyInstance);
+                    s_PackageItemPackageProp = FindPropertyInHierarchy(PackageItemType, "package", isStatic: false);
+                    s_PackageItemTargetVersionProp = FindPropertyInHierarchy(PackageItemType, "targetVersion", isStatic: false);
+                    s_PackageItemSelectedVersionProp = FindPropertyInHierarchy(PackageItemType, "selectedVersion", isStatic: false);
                 }
             }
             catch
             {
                 // 内部 API が異なる Unity バージョンでもサイレントに動作継続する
             }
+        }
+
+        private static void OnBeforeShutdown()
+        {
+            FlushPublisherCache();
         }
 
         private static object ResolveService(Type serviceType, string fallbackFieldName)
@@ -333,14 +351,25 @@ namespace PackageManagerQOL
 
                 if (s_ServicesResolveMethod != null)
                 {
-                    var closed = s_ServicesResolveMethod.MakeGenericMethod(serviceType);
-                    object resolved = closed.Invoke(sc, null);
-                    if (resolved != null) return resolved;
+                    if (!s_ClosedResolveMethodCache.TryGetValue(serviceType, out MethodInfo closed))
+                    {
+                        closed = s_ServicesResolveMethod.MakeGenericMethod(serviceType);
+                        s_ClosedResolveMethodCache[serviceType] = closed;
+                    }
+                    if (closed != null)
+                    {
+                        object resolved = closed.Invoke(sc, null);
+                        if (resolved != null) return resolved;
+                    }
                 }
 
                 if (!string.IsNullOrEmpty(fallbackFieldName))
                 {
-                    var f = FindFieldInHierarchy(s_ServicesContainerType, fallbackFieldName, isStatic: false);
+                    if (!s_ServiceFallbackFieldCache.TryGetValue(fallbackFieldName, out FieldInfo f))
+                    {
+                        f = FindFieldInHierarchy(s_ServicesContainerType, fallbackFieldName, isStatic: false);
+                        s_ServiceFallbackFieldCache[fallbackFieldName] = f;
+                    }
                     if (f != null) return f.GetValue(sc);
                 }
             }
@@ -349,6 +378,27 @@ namespace PackageManagerQOL
             }
 
             return null;
+        }
+
+        public static bool TryExtractPackageUniqueId(VisualElement packageItemElement, out string uniqueId)
+        {
+            uniqueId = string.Empty;
+            if (packageItemElement == null) return false;
+            EnsureInitialized();
+            if (PackageItemType == null || !PackageItemType.IsInstanceOfType(packageItemElement)) return false;
+
+            try
+            {
+                object pkg = s_PackageItemPackageProp?.GetValue(packageItemElement);
+                if (pkg == null) return false;
+                var pAcc = GetPackageAccessors(pkg.GetType());
+                uniqueId = pAcc.UniqueId?.GetValue(pkg) as string ?? string.Empty;
+                return !string.IsNullOrEmpty(uniqueId);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static bool IsPackageItem(VisualElement element)
@@ -642,8 +692,12 @@ namespace PackageManagerQOL
 
                 if (s_PackageDatabaseDownloadMethod != null)
                 {
-                    s_PackageDatabaseDownloadMethod.Invoke(db, new object[] { pkg });
-                    return true;
+                    var ps = s_PackageDatabaseDownloadMethod.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType.IsInstanceOfType(pkg))
+                    {
+                        s_PackageDatabaseDownloadMethod.Invoke(db, new object[] { pkg });
+                        return true;
+                    }
                 }
 
                 if (s_DownloadManagerDownloadMethod != null)
@@ -651,8 +705,12 @@ namespace PackageManagerQOL
                     object dm = ResolveService(s_AssetStoreDownloadManagerType, "m_AssetStoreDownloadManager");
                     if (dm != null)
                     {
-                        s_DownloadManagerDownloadMethod.Invoke(dm, new object[] { pkg });
-                        return true;
+                        var ps = s_DownloadManagerDownloadMethod.GetParameters();
+                        if (ps.Length == 1 && ps[0].ParameterType.IsInstanceOfType(pkg))
+                        {
+                            s_DownloadManagerDownloadMethod.Invoke(dm, new object[] { pkg });
+                            return true;
+                        }
                     }
                 }
             }
@@ -663,10 +721,18 @@ namespace PackageManagerQOL
             return false;
         }
 
-        public static void GetDownloadStatus(string productIdString, out bool isInProgress, out float progress, out string errorMessage)
+        public static void GetDownloadStatus(
+            string productIdString,
+            out bool isInProgress,
+            out bool isPaused,
+            out bool isPendingOrDecrypting,
+            out float progress01,
+            out string errorMessage)
         {
             isInProgress = false;
-            progress = 0f;
+            isPaused = false;
+            isPendingOrDecrypting = false;
+            progress01 = 0f;
             errorMessage = string.Empty;
             if (string.IsNullOrEmpty(productIdString)) return;
 
@@ -685,9 +751,30 @@ namespace PackageManagerQOL
                 object inProgObj = FindPropertyInHierarchy(ot, "isInProgress", isStatic: false)?.GetValue(op);
                 if (inProgObj is bool b) isInProgress = b;
 
+                object pausedObj = FindPropertyInHierarchy(ot, "isInPause", isStatic: false)?.GetValue(op);
+                if (pausedObj is bool pa) isPaused = pa;
+
+                string stateName = FindPropertyInHierarchy(ot, "state", isStatic: false)?.GetValue(op)?.ToString() ?? string.Empty;
+                if (!string.IsNullOrEmpty(stateName))
+                {
+                    if (stateName.IndexOf("Pause", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        isPaused = true;
+                    }
+                    else if (stateName.IndexOf("Download", StringComparison.OrdinalIgnoreCase) >= 0
+                        || stateName.IndexOf("Decrypt", StringComparison.OrdinalIgnoreCase) >= 0
+                        || stateName.IndexOf("Resume", StringComparison.OrdinalIgnoreCase) >= 0
+                        || stateName.IndexOf("Request", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        isPendingOrDecrypting = true;
+                    }
+                }
+
                 object progObj = FindPropertyInHierarchy(ot, "progressPercentage", isStatic: false)?.GetValue(op);
-                if (progObj is float f) progress = f;
-                else if (progObj is double d) progress = (float)d;
+                if (progObj is float f) progress01 = f;
+                else if (progObj is double d) progress01 = (float)d;
+                if (progress01 > 1.001f) progress01 /= 100f;
+                progress01 = Mathf.Clamp01(progress01);
 
                 errorMessage = FindPropertyInHierarchy(ot, "errorMessage", isStatic: false)?.GetValue(op) as string ?? string.Empty;
             }
@@ -799,16 +886,19 @@ namespace PackageManagerQOL
 
         public static bool TryPauseDownload(string productId)
         {
+            EnsureInitialized();
             return InvokeDownloadControl(s_PauseDownloadMethod, productId);
         }
 
         public static bool TryResumeDownload(string productId)
         {
+            EnsureInitialized();
             return InvokeDownloadControl(s_ResumeDownloadMethod, productId);
         }
 
         public static bool TryAbortDownload(string productId)
         {
+            EnsureInitialized();
             return InvokeDownloadControl(s_AbortDownloadMethod, productId);
         }
 
@@ -832,14 +922,31 @@ namespace PackageManagerQOL
         private static bool InvokeDownloadControl(MethodInfo method, string productId)
         {
             if (method == null || string.IsNullOrEmpty(productId)) return false;
-            EnsureInitialized();
             try
             {
                 object dm = ResolveService(s_AssetStoreDownloadManagerType, "m_AssetStoreDownloadManager");
                 if (dm == null) return false;
 
                 var pType = method.GetParameters()[0].ParameterType;
-                object arg = pType == typeof(long) && long.TryParse(productId, out long parsed) ? (object)parsed : productId;
+                object arg;
+                if (pType == typeof(string))
+                {
+                    arg = productId;
+                }
+                else if (pType == typeof(long))
+                {
+                    if (!long.TryParse(productId, out long parsed)) return false;
+                    arg = parsed;
+                }
+                else if (pType == typeof(int))
+                {
+                    if (!int.TryParse(productId, out int parsedInt)) return false;
+                    arg = parsedInt;
+                }
+                else
+                {
+                    return false;
+                }
                 method.Invoke(dm, new[] { arg });
                 return true;
             }
@@ -851,11 +958,21 @@ namespace PackageManagerQOL
 
         private static MethodInfo FindSingleParamMethod(Type t, string name)
         {
+            MethodInfo longCandidate = null;
+            MethodInfo intCandidate = null;
+            MethodInfo fallback = null;
             foreach (var m in t.GetMethods(AnyInstance))
             {
-                if (m.Name == name && m.GetParameters().Length == 1) return m;
+                if (m.Name != name) continue;
+                var ps = m.GetParameters();
+                if (ps.Length != 1) continue;
+                Type pt = ps[0].ParameterType;
+                if (pt == typeof(string)) return m;
+                if (pt == typeof(long) && longCandidate == null) longCandidate = m;
+                else if (pt == typeof(int) && intCandidate == null) intCandidate = m;
+                else if (fallback == null) fallback = m;
             }
-            return null;
+            return longCandidate ?? intCandidate ?? fallback;
         }
 
         public static void RequestProductDetailsFetch(string packageUniqueId)
@@ -961,41 +1078,47 @@ namespace PackageManagerQOL
 
         private static void HookEventOrField(object target, string memberName, bool isFilterEvent)
         {
-            if (target == null) return;
-            var t = target.GetType();
-
-            var ev = t.GetEvent(memberName, AnyInstance);
-            if (ev != null && ev.EventHandlerType != null)
+            if (target == null || string.IsNullOrEmpty(memberName)) return;
+            try
             {
-                var handler = CreateForwardingDelegate(ev.EventHandlerType, isFilterEvent);
-                if (handler != null)
+                var t = target.GetType();
+
+                var ev = FindEventInHierarchy(t, memberName);
+                if (ev != null && ev.EventHandlerType != null)
                 {
-                    ev.AddEventHandler(target, handler);
-                    s_Subscriptions.Add(new EventSubscription
+                    var handler = CreateForwardingDelegate(ev.EventHandlerType, isFilterEvent);
+                    if (handler != null)
                     {
-                        Target = target,
-                        EventInfo = ev,
-                        Handler = handler
-                    });
+                        ev.AddEventHandler(target, handler);
+                        s_Subscriptions.Add(new EventSubscription
+                        {
+                            Target = target,
+                            EventInfo = ev,
+                            Handler = handler
+                        });
+                    }
+                    return;
                 }
-                return;
+
+                var fld = FindFieldInHierarchy(t, memberName, isStatic: false);
+                if (fld != null && typeof(Delegate).IsAssignableFrom(fld.FieldType))
+                {
+                    var handler = CreateForwardingDelegate(fld.FieldType, isFilterEvent);
+                    if (handler != null)
+                    {
+                        var existing = fld.GetValue(target) as Delegate;
+                        fld.SetValue(target, Delegate.Combine(existing, handler));
+                        s_Subscriptions.Add(new EventSubscription
+                        {
+                            Target = target,
+                            DelegateField = fld,
+                            Handler = handler
+                        });
+                    }
+                }
             }
-
-            var fld = FindFieldInHierarchy(t, memberName, isStatic: false);
-            if (fld != null && typeof(Delegate).IsAssignableFrom(fld.FieldType))
+            catch
             {
-                var handler = CreateForwardingDelegate(fld.FieldType, isFilterEvent);
-                if (handler != null)
-                {
-                    var existing = fld.GetValue(target) as Delegate;
-                    fld.SetValue(target, Delegate.Combine(existing, handler));
-                    s_Subscriptions.Add(new EventSubscription
-                    {
-                        Target = target,
-                        DelegateField = fld,
-                        Handler = handler
-                    });
-                }
             }
         }
 
@@ -1005,22 +1128,35 @@ namespace PackageManagerQOL
             if (invoke == null || invoke.ReturnType != typeof(void)) return null;
 
             var parameters = invoke.GetParameters();
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                if (parameters[i].ParameterType.IsByRef || parameters[i].ParameterType.IsPointer)
+                {
+                    return null;
+                }
+            }
+
             var selfType = typeof(PackageManagerReflection);
 
             if (parameters.Length == 0)
             {
                 var m = selfType.GetMethod(isFilterEvent ? nameof(OnFilterEvent0) : nameof(OnEvent0), AnyStatic);
-                return Delegate.CreateDelegate(delegateType, m);
+                return m != null ? Delegate.CreateDelegate(delegateType, m) : null;
             }
             if (parameters.Length == 1)
             {
-                var m = selfType.GetMethod(isFilterEvent ? nameof(OnFilterEvent1) : nameof(OnEvent1), AnyStatic).MakeGenericMethod(parameters[0].ParameterType);
-                return Delegate.CreateDelegate(delegateType, m);
+                var m = selfType.GetMethod(isFilterEvent ? nameof(OnFilterEvent1) : nameof(OnEvent1), AnyStatic);
+                return m != null ? Delegate.CreateDelegate(delegateType, m.MakeGenericMethod(parameters[0].ParameterType)) : null;
             }
             if (parameters.Length == 2)
             {
-                var m = selfType.GetMethod(isFilterEvent ? nameof(OnFilterEvent2) : nameof(OnEvent2), AnyStatic).MakeGenericMethod(parameters[0].ParameterType, parameters[1].ParameterType);
-                return Delegate.CreateDelegate(delegateType, m);
+                var m = selfType.GetMethod(isFilterEvent ? nameof(OnFilterEvent2) : nameof(OnEvent2), AnyStatic);
+                return m != null ? Delegate.CreateDelegate(delegateType, m.MakeGenericMethod(parameters[0].ParameterType, parameters[1].ParameterType)) : null;
+            }
+            if (parameters.Length == 3)
+            {
+                var m = selfType.GetMethod(isFilterEvent ? nameof(OnFilterEvent3) : nameof(OnEvent3), AnyStatic);
+                return m != null ? Delegate.CreateDelegate(delegateType, m.MakeGenericMethod(parameters[0].ParameterType, parameters[1].ParameterType, parameters[2].ParameterType)) : null;
             }
             return null;
         }
@@ -1028,9 +1164,11 @@ namespace PackageManagerQOL
         private static void OnEvent0() => s_OnDataUpdated?.Invoke();
         private static void OnEvent1<T1>(T1 _) => s_OnDataUpdated?.Invoke();
         private static void OnEvent2<T1, T2>(T1 _, T2 __) => s_OnDataUpdated?.Invoke();
+        private static void OnEvent3<T1, T2, T3>(T1 _, T2 __, T3 ___) => s_OnDataUpdated?.Invoke();
         private static void OnFilterEvent0() => s_OnFiltersChanged?.Invoke();
         private static void OnFilterEvent1<T1>(T1 _) => s_OnFiltersChanged?.Invoke();
         private static void OnFilterEvent2<T1, T2>(T1 _, T2 __) => s_OnFiltersChanged?.Invoke();
+        private static void OnFilterEvent3<T1, T2, T3>(T1 _, T2 __, T3 ___) => s_OnFiltersChanged?.Invoke();
 
         #region Publisher Sort Helpers
 
@@ -1039,14 +1177,20 @@ namespace PackageManagerQOL
             if (windowRoot == null) return null;
             EnsureInitialized();
 
-            if (PackageManagerToolbarType != null && s_ToolbarOrderingMenuProp != null)
+            try
             {
-                VisualElement toolbar = FindFirstElementOfType(windowRoot, PackageManagerToolbarType);
-                if (toolbar != null)
+                if (PackageManagerToolbarType != null && s_ToolbarOrderingMenuProp != null)
                 {
-                    var menu = s_ToolbarOrderingMenuProp.GetValue(toolbar) as ToolbarMenu;
-                    if (menu != null) return menu;
+                    VisualElement toolbar = FindFirstElementOfType(windowRoot, PackageManagerToolbarType);
+                    if (toolbar != null)
+                    {
+                        var menu = s_ToolbarOrderingMenuProp.GetValue(toolbar) as ToolbarMenu;
+                        if (menu != null) return menu;
+                    }
                 }
+            }
+            catch
+            {
             }
 
             return windowRoot.Q<ToolbarMenu>("toolbarOrderingMenu");
@@ -1107,11 +1251,24 @@ namespace PackageManagerQOL
         {
             if (visualState == null) return string.Empty;
             EnsureInitialized();
-            if (s_VisualStateUniqueIdField != null)
+            try
             {
-                return s_VisualStateUniqueIdField.GetValue(visualState) as string ?? string.Empty;
+                if (s_VisualStateUniqueIdField != null
+                    && s_VisualStateUniqueIdField.DeclaringType != null
+                    && s_VisualStateUniqueIdField.DeclaringType.IsInstanceOfType(visualState))
+                {
+                    return s_VisualStateUniqueIdField.GetValue(visualState) as string ?? string.Empty;
+                }
+                Type vt = visualState.GetType();
+                return (FindFieldInHierarchy(vt, "packageUniqueId", isStatic: false)?.GetValue(visualState) as string)
+                    ?? (FindPropertyInHierarchy(vt, "packageUniqueId", isStatic: false)?.GetValue(visualState) as string)
+                    ?? (FindPropertyInHierarchy(vt, "uniqueId", isStatic: false)?.GetValue(visualState) as string)
+                    ?? string.Empty;
             }
-            return FindFieldInHierarchy(visualState.GetType(), "packageUniqueId", isStatic: false)?.GetValue(visualState) as string ?? string.Empty;
+            catch
+            {
+                return string.Empty;
+            }
         }
 
         public static bool TrySortCurrentPageVisualStates(Comparison<object> comparison)
@@ -1350,7 +1507,14 @@ namespace PackageManagerQOL
             }
         }
 
-        private static void FlushPublisherCache()
+        public static void ClearPublisherCache()
+        {
+            s_PublisherCache.Clear();
+            s_PublisherCacheDirty = false;
+            s_PublisherCacheLoaded = false;
+        }
+
+        public static void FlushPublisherCache()
         {
             s_PublisherSaveScheduled = false;
             if (!s_PublisherCacheDirty) return;
@@ -1371,7 +1535,13 @@ namespace PackageManagerQOL
                     data.Keys.Add(kv.Key);
                     data.Values.Add(kv.Value);
                 }
-                File.WriteAllText(path, JsonUtility.ToJson(data));
+                string tmpPath = path + ".tmp";
+                File.WriteAllText(tmpPath, JsonUtility.ToJson(data));
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+                File.Move(tmpPath, path);
             }
             catch
             {
@@ -1750,26 +1920,76 @@ namespace PackageManagerQOL
 
         private static PropertyInfo FindPropertyInHierarchy(Type type, string name, bool isStatic)
         {
+            if (type == null || string.IsNullOrEmpty(name)) return null;
+            var key = (type, name, isStatic);
+            if (s_PropertyLookupCache.TryGetValue(key, out PropertyInfo cached))
+            {
+                return cached;
+            }
+
             BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly
                 | (isStatic ? BindingFlags.Static : BindingFlags.Instance);
+            PropertyInfo found = null;
             for (Type cur = type; cur != null; cur = cur.BaseType)
             {
                 var p = cur.GetProperty(name, flags);
-                if (p != null) return p;
+                if (p != null)
+                {
+                    found = p;
+                    break;
+                }
             }
-            return null;
+            s_PropertyLookupCache[key] = found;
+            return found;
         }
 
         private static FieldInfo FindFieldInHierarchy(Type type, string name, bool isStatic)
         {
+            if (type == null || string.IsNullOrEmpty(name)) return null;
+            var key = (type, name, isStatic);
+            if (s_FieldLookupCache.TryGetValue(key, out FieldInfo cached))
+            {
+                return cached;
+            }
+
             BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly
                 | (isStatic ? BindingFlags.Static : BindingFlags.Instance);
+            FieldInfo found = null;
             for (Type cur = type; cur != null; cur = cur.BaseType)
             {
                 var f = cur.GetField(name, flags);
-                if (f != null) return f;
+                if (f != null)
+                {
+                    found = f;
+                    break;
+                }
             }
-            return null;
+            s_FieldLookupCache[key] = found;
+            return found;
+        }
+
+        private static EventInfo FindEventInHierarchy(Type type, string name)
+        {
+            if (type == null || string.IsNullOrEmpty(name)) return null;
+            var key = (type, name);
+            if (s_EventLookupCache.TryGetValue(key, out EventInfo cached))
+            {
+                return cached;
+            }
+
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            EventInfo found = null;
+            for (Type cur = type; cur != null; cur = cur.BaseType)
+            {
+                var ev = cur.GetEvent(name, flags);
+                if (ev != null)
+                {
+                    found = ev;
+                    break;
+                }
+            }
+            s_EventLookupCache[key] = found;
+            return found;
         }
 
         private static long ParseLong(object value)
@@ -1805,8 +2025,8 @@ namespace PackageManagerQOL
             {
                 acc = new ProductTypeAccessors
                 {
-                    Id = t.GetProperty("id", AnyInstance),
-                    Images = t.GetProperty("images", AnyInstance)
+                    Id = FindPropertyInHierarchy(t, "id", isStatic: false),
+                    Images = FindPropertyInHierarchy(t, "images", isStatic: false)
                 };
                 s_ProductAccessors[t] = acc;
             }
@@ -1819,13 +2039,13 @@ namespace PackageManagerQOL
             {
                 acc = new VersionTypeAccessors
                 {
-                    DisplayName = t.GetProperty("displayName", AnyInstance),
-                    VersionString = t.GetProperty("versionString", AnyInstance),
-                    Author = t.GetProperty("author", AnyInstance),
-                    ResolvedPath = t.GetProperty("resolvedPath", AnyInstance),
-                    ResolvedPathField = t.GetField("m_ResolvedPath", AnyInstance),
-                    LocalPath = t.GetProperty("localPath", AnyInstance),
-                    SourcePath = t.GetProperty("sourcePath", AnyInstance)
+                    DisplayName = FindPropertyInHierarchy(t, "displayName", isStatic: false),
+                    VersionString = FindPropertyInHierarchy(t, "versionString", isStatic: false),
+                    Author = FindPropertyInHierarchy(t, "author", isStatic: false),
+                    ResolvedPath = FindPropertyInHierarchy(t, "resolvedPath", isStatic: false),
+                    ResolvedPathField = FindFieldInHierarchy(t, "m_ResolvedPath", isStatic: false),
+                    LocalPath = FindPropertyInHierarchy(t, "localPath", isStatic: false),
+                    SourcePath = FindPropertyInHierarchy(t, "sourcePath", isStatic: false)
                 };
                 s_VersionAccessors[t] = acc;
             }
@@ -1838,12 +2058,12 @@ namespace PackageManagerQOL
             {
                 acc = new ImageTypeAccessors
                 {
-                    ThumbnailUrlField = t.GetField("thumbnailUrl", AnyInstance),
-                    ThumbnailUrlProp = t.GetProperty("thumbnailUrl", AnyInstance),
-                    UrlField = t.GetField("url", AnyInstance),
-                    UrlProp = t.GetProperty("url", AnyInstance),
-                    TypeField = t.GetField("type", AnyInstance),
-                    TypeProp = t.GetProperty("type", AnyInstance)
+                    ThumbnailUrlField = FindFieldInHierarchy(t, "thumbnailUrl", isStatic: false),
+                    ThumbnailUrlProp = FindPropertyInHierarchy(t, "thumbnailUrl", isStatic: false),
+                    UrlField = FindFieldInHierarchy(t, "url", isStatic: false),
+                    UrlProp = FindPropertyInHierarchy(t, "url", isStatic: false),
+                    TypeField = FindFieldInHierarchy(t, "type", isStatic: false),
+                    TypeProp = FindPropertyInHierarchy(t, "type", isStatic: false)
                 };
                 s_ImageAccessors[t] = acc;
             }

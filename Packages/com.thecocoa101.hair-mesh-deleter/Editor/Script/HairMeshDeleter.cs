@@ -5,8 +5,10 @@ using System.IO;
 using System.Linq;
 using Unity.Collections;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
 
 /// <summary>
 /// Hair Mesh Deleter — Cocoa's Toolbox
@@ -103,10 +105,10 @@ public class HairMeshDeleter : EditorWindow
     private int _hoveredIslandId = -1;
     private bool _isSceneDragging = false;
     private bool _sceneDragAddMode = true;
-    private int _overlappingUnselectedCount = 0;
 
     // リアルタイム削除プレビュー用の一時Mesh管理
     private bool _isDeletePreviewApplied = false;
+    private bool _restorePreviewAfterSave = false;
     private Component _previewAppliedRenderer;
     private Mesh _originalSharedMesh;
     private Mesh _tempPreviewMesh;
@@ -237,6 +239,14 @@ public class HairMeshDeleter : EditorWindow
         AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
         EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
         EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+        EditorSceneManager.sceneSaving -= OnSceneSaving;
+        EditorSceneManager.sceneSaving += OnSceneSaving;
+        EditorSceneManager.sceneSaved -= OnSceneSaved;
+        EditorSceneManager.sceneSaved += OnSceneSaved;
+        PrefabStage.prefabSaving -= OnPrefabSaving;
+        PrefabStage.prefabSaving += OnPrefabSaving;
+        PrefabStage.prefabSaved -= OnPrefabSaved;
+        PrefabStage.prefabSaved += OnPrefabSaved;
 
         SyncHashSetFromSerializedList();
         if (_activeRenderer != null || _targetRootOrGo != null)
@@ -251,16 +261,23 @@ public class HairMeshDeleter : EditorWindow
         Undo.undoRedoPerformed -= OnUndoRedo;
         AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
         EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
+        EditorSceneManager.sceneSaving -= OnSceneSaving;
+        EditorSceneManager.sceneSaved -= OnSceneSaved;
+        PrefabStage.prefabSaving -= OnPrefabSaving;
+        PrefabStage.prefabSaved -= OnPrefabSaved;
+        _restorePreviewAfterSave = false;
         RestoreDeletePreview();
     }
 
     private void OnDestroy()
     {
+        _restorePreviewAfterSave = false;
         RestoreDeletePreview();
     }
 
     private void OnBeforeAssemblyReload()
     {
+        _restorePreviewAfterSave = false;
         RestoreDeletePreview();
     }
 
@@ -268,13 +285,73 @@ public class HairMeshDeleter : EditorWindow
     {
         if (state == PlayModeStateChange.ExitingEditMode)
         {
+            _restorePreviewAfterSave = false;
             RestoreDeletePreview();
+        }
+    }
+
+    private void OnSceneSaving(Scene scene, string path)
+    {
+        if (_isDeletePreviewApplied)
+        {
+            _restorePreviewAfterSave = true;
+            RestoreDeletePreview();
+        }
+    }
+
+    private void OnSceneSaved(Scene scene)
+    {
+        if (_restorePreviewAfterSave)
+        {
+            _restorePreviewAfterSave = false;
+            UpdateSelectionStatsAndPreview();
+        }
+    }
+
+    private void OnPrefabSaving(GameObject prefabContentsRoot)
+    {
+        if (_isDeletePreviewApplied)
+        {
+            _restorePreviewAfterSave = true;
+            RestoreDeletePreview();
+        }
+    }
+
+    private void OnPrefabSaved(GameObject prefabContentsRoot)
+    {
+        if (_restorePreviewAfterSave)
+        {
+            _restorePreviewAfterSave = false;
+            UpdateSelectionStatsAndPreview();
         }
     }
 
     private void OnUndoRedo()
     {
         SyncHashSetFromSerializedList();
+
+        if (_activeRenderer == null)
+        {
+            RestoreDeletePreview();
+            _ctx = null;
+            _hoveredIslandId = -1;
+            Repaint();
+            SceneView.RepaintAll();
+            return;
+        }
+
+        if (!_isDeletePreviewApplied && _ctx != null)
+        {
+            Mesh currentMesh = _ctx.SMR != null ? _ctx.SMR.sharedMesh : (_ctx.MF != null ? _ctx.MF.sharedMesh : null);
+            if (currentMesh != _ctx.SourceMesh)
+            {
+                RebuildContext(keepSelection: false);
+                Repaint();
+                SceneView.RepaintAll();
+                return;
+            }
+        }
+
         UpdateSelectionStatsAndPreview();
         Repaint();
         SceneView.RepaintAll();
@@ -357,6 +434,8 @@ public class HairMeshDeleter : EditorWindow
     private void RebuildContext(bool keepSelection)
     {
         RestoreDeletePreview();
+        _hoveredIslandId = -1;
+        _isSceneDragging = false;
 
         if (_activeRenderer == null && _targetRootOrGo != null)
         {
@@ -366,6 +445,7 @@ public class HairMeshDeleter : EditorWindow
         if (_activeRenderer == null)
         {
             _ctx = null;
+            _currentSlotTexture = null;
             _selectedIslands.Clear();
             _selectedIslandList.Clear();
             return;
@@ -374,7 +454,10 @@ public class HairMeshDeleter : EditorWindow
         _ctx = HairMeshContext.Create(_activeRenderer);
         if (_ctx == null || !_ctx.IsValid)
         {
-            SetStatus("有効なメッシュが見つかりませんでした。", MessageType.Warning);
+            string err = (_ctx != null && !string.IsNullOrEmpty(_ctx.LastError))
+                ? _ctx.LastError
+                : "有効なメッシュが見つかりませんでした。";
+            SetStatus(err, MessageType.Warning);
             return;
         }
 
@@ -518,6 +601,8 @@ public class HairMeshDeleter : EditorWindow
         }
         SyncSerializedListFromHashSet();
         UpdateSelectionStatsAndPreview();
+        Repaint();
+        SceneView.RepaintAll();
     }
 
     private void InvertIslandSelection()
@@ -533,6 +618,8 @@ public class HairMeshDeleter : EditorWindow
         }
         SyncSerializedListFromHashSet();
         UpdateSelectionStatsAndPreview();
+        Repaint();
+        SceneView.RepaintAll();
     }
 
     private void ClearIslandSelection()
@@ -542,14 +629,13 @@ public class HairMeshDeleter : EditorWindow
         _selectedIslands.Clear();
         SyncSerializedListFromHashSet();
         UpdateSelectionStatsAndPreview();
+        Repaint();
+        SceneView.RepaintAll();
     }
 
     private void UpdateSelectionStatsAndPreview()
     {
         if (_ctx == null || !_ctx.IsValid) return;
-
-        int subFilter = GetEffectiveSubMeshFilter();
-        _overlappingUnselectedCount = _ctx.CountOverlappingUnselectedIslands(_selectedIslands, subFilter);
 
         if (_liveDeletePreview && _selectedIslands.Count > 0)
         {
@@ -563,17 +649,25 @@ public class HairMeshDeleter : EditorWindow
 
     private void ApplyDeletePreview()
     {
-        if (_ctx == null || _ctx.TargetRenderer == null) return;
+        if (_ctx == null || _ctx.TargetRenderer == null || _ctx.SourceMesh == null) return;
 
         if (_isDeletePreviewApplied && _previewAppliedRenderer != _ctx.TargetRenderer)
         {
             RestoreDeletePreview();
         }
 
+        Mesh baseMesh = _isDeletePreviewApplied && _originalSharedMesh != null
+            ? _originalSharedMesh
+            : _ctx.SourceMesh;
+        if (baseMesh == null) return;
+
+        Mesh nextPreview = BuildFastPreviewDeletedMesh(baseMesh, _ctx, _selectedIslands);
+        if (nextPreview == null) return;
+
         if (!_isDeletePreviewApplied)
         {
             _previewAppliedRenderer = _ctx.TargetRenderer;
-            _originalSharedMesh = _ctx.SourceMesh;
+            _originalSharedMesh = baseMesh;
             _isDeletePreviewApplied = true;
         }
 
@@ -584,7 +678,7 @@ public class HairMeshDeleter : EditorWindow
         }
 
         // プレビュー用メッシュは高速生成のため、頂点配列はそのまま維持し、削除された三角形だけ抜いた軽量サブメッシュを作る
-        _tempPreviewMesh = BuildFastPreviewDeletedMesh(_originalSharedMesh, _ctx, _selectedIslands);
+        _tempPreviewMesh = nextPreview;
         _tempPreviewMesh.hideFlags = HideFlags.HideAndDontSave;
 
         if (_ctx.SMR != null) _ctx.SMR.sharedMesh = _tempPreviewMesh;
@@ -645,6 +739,9 @@ public class HairMeshDeleter : EditorWindow
 
         for (int s = 0; s < subCount; s++)
         {
+            if (srcMesh.GetTopology(s) != MeshTopology.Triangles)
+                continue;
+
             int[] origTris = srcMesh.GetTriangles(s);
             var remainTris = new List<int>(origTris.Length);
 
@@ -679,10 +776,21 @@ public class HairMeshDeleter : EditorWindow
 
     private void OnSceneGUI(SceneView sceneView)
     {
-        if (_ctx == null || !_ctx.IsValid) return;
+        if (_ctx == null || !_ctx.IsValid)
+        {
+            if (_isDeletePreviewApplied) RestoreDeletePreview();
+            return;
+        }
 
         Event e = Event.current;
         int subFilter = GetEffectiveSubMeshFilter();
+
+        // ドラッグ状態の安全解除（SceneView外でのMouseUp・Ignore対応）
+        if ((e.type == EventType.MouseUp || e.type == EventType.Ignore) && _isSceneDragging)
+        {
+            _isSceneDragging = false;
+            if (e.type == EventType.MouseUp && e.button == 0) e.Use();
+        }
 
         // 削除プレビューON かつ ゴースト非表示 のときは、すでに消したアイランドをスキップして奥の髪をクリックできるようにする
         bool skipDeletedOnRaycast = _liveDeletePreview && !_showDeletedGhostAndAllowRepick;
@@ -720,7 +828,19 @@ public class HairMeshDeleter : EditorWindow
             _ctx.Islands.Count,
             _hoveredIslandId,
             () => { ClearIslandSelection(); Repaint(); },
-            () => { _scenePickActive = false; _hoveredIslandId = -1; Repaint(); SceneView.RepaintAll(); });
+            () => { _scenePickActive = false; _hoveredIslandId = -1; _isSceneDragging = false; Repaint(); SceneView.RepaintAll(); });
+
+        // HUD 領域上のマウス操作は SceneView のレイキャストへ貫通させない
+        if (HairSceneOverlayRenderer.SceneHUDRect.Contains(e.mousePosition))
+        {
+            if (_hoveredIslandId != -1)
+            {
+                _hoveredIslandId = -1;
+                sceneView.Repaint();
+                Repaint();
+            }
+            return;
+        }
 
         if (e.alt || e.button == 1 || e.button == 2)
             return;
@@ -898,6 +1018,17 @@ public class HairMeshDeleter : EditorWindow
                     }
                 }
             }
+
+            if (_targetRootOrGo != null && _candidateRenderers.Count == 0)
+            {
+                EditorGUILayout.HelpBox(
+                    "指定されたオブジェクト配下に有効な Mesh を持つ SkinnedMeshRenderer / MeshRenderer が見つかりませんでした。",
+                    MessageType.Warning);
+            }
+            else if (_ctx != null && !_ctx.IsValid && !string.IsNullOrEmpty(_ctx.LastError))
+            {
+                EditorGUILayout.HelpBox(_ctx.LastError, MessageType.Warning);
+            }
         }
     }
 
@@ -940,10 +1071,18 @@ public class HairMeshDeleter : EditorWindow
                 RebuildContext(keepSelection: false);
             }
 
-            _clickBehavior = (HairClickBehavior)EditorGUILayout.Popup(
-                "クリック動作",
-                (int)_clickBehavior,
-                new[] { "クリックで削除対象に追加/解除 (トグル・なぞり対応)", "通常クリックで単一選択 (Shiftで追加)" });
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                _clickBehavior = (HairClickBehavior)EditorGUILayout.Popup(
+                    "クリック動作",
+                    (int)_clickBehavior,
+                    new[] { "クリックで削除対象に追加/解除 (トグル・なぞり対応)", "通常クリックで単一選択 (Shiftで追加)" });
+
+                _raycastBothSides = EditorGUILayout.ToggleLeft(
+                    new GUIContent("両面", "裏向きのポリゴンもクリック対象にします（髪メッシュ推奨）"),
+                    _raycastBothSides,
+                    GUILayout.Width(48f));
+            }
 
             EditorGUILayout.Space(2f);
 
@@ -1003,6 +1142,14 @@ public class HairMeshDeleter : EditorWindow
                 EditorGUILayout.LabelField(
                     $"削除対象: {_selectedIslands.Count} / {_ctx.Islands.Count} 房  |  削減: -{deleteTris:N0} tris ({pct:0.0}%)  →  残り: {remainTris:N0} tris",
                     EditorStyles.miniBoldLabel);
+
+                if (_isDeletePreviewApplied)
+                {
+                    EditorGUILayout.Space(2f);
+                    EditorGUILayout.HelpBox(
+                        "削除プレビュー適用中です（未保存）。ウィンドウを閉じると元のメッシュに戻ります。確定するには下の「.mesh 保存」を実行してください。",
+                        MessageType.Warning);
+                }
             }
         }
     }
@@ -1136,10 +1283,47 @@ public class HairMeshDeleter : EditorWindow
 
             EditorGUILayout.Space(4f);
 
-            bool canExecute = _ctx != null && _ctx.IsValid && _selectedIslands.Count > 0 && _selectedIslands.Count < _ctx.Islands.Count;
-            if (_ctx != null && _selectedIslands.Count >= _ctx.Islands.Count && _ctx.Islands.Count > 0)
+            int totalTrisForExec = _ctx != null ? _ctx.Triangles.Length : 0;
+            int deleteTrisForExec = 0;
+            int emptySubMeshCount = 0;
+            if (_ctx != null && _selectedIslands.Count > 0)
             {
-                EditorGUILayout.HelpBox("すべての房が削除対象になっています。少なくとも1つ以上の房を残してください。", MessageType.Warning);
+                int[] subTotal = new int[_ctx.SubMeshCount];
+                int[] subDeleted = new int[_ctx.SubMeshCount];
+                for (int i = 0; i < _ctx.Triangles.Length; i++)
+                {
+                    int sm = _ctx.Triangles[i].SubMeshIndex;
+                    if (sm >= 0 && sm < subTotal.Length) subTotal[sm]++;
+                }
+                foreach (int id in _selectedIslands)
+                {
+                    if (id < 0 || id >= _ctx.Islands.Count) continue;
+                    int[] gTris = _ctx.Islands[id].GlobalTriangles;
+                    deleteTrisForExec += gTris.Length;
+                    for (int k = 0; k < gTris.Length; k++)
+                    {
+                        int sm = _ctx.Triangles[gTris[k]].SubMeshIndex;
+                        if (sm >= 0 && sm < subDeleted.Length) subDeleted[sm]++;
+                    }
+                }
+                for (int s = 0; s < subTotal.Length; s++)
+                {
+                    if (subTotal[s] > 0 && subDeleted[s] >= subTotal[s])
+                        emptySubMeshCount++;
+                }
+            }
+
+            int remainTrisForExec = Mathf.Max(0, totalTrisForExec - deleteTrisForExec);
+            bool canExecute = _ctx != null && _ctx.IsValid && _selectedIslands.Count > 0 && remainTrisForExec > 0;
+            if (_ctx != null && _selectedIslands.Count > 0 && remainTrisForExec == 0)
+            {
+                EditorGUILayout.HelpBox("すべてのポリゴンが削除対象になっています。少なくとも1つ以上の房を残してください。", MessageType.Warning);
+            }
+            else if (_ctx != null && _ctx.SubMeshCount > 1 && emptySubMeshCount > 0 && remainTrisForExec > 0)
+            {
+                EditorGUILayout.HelpBox(
+                    $"{emptySubMeshCount} 個のマテリアルスロットが0ポリゴンになりますが、他スロットのマテリアル割り当てズレを防ぐためスロット構成自体は維持して保存されます。",
+                    MessageType.Info);
             }
 
             using (new EditorGUI.DisabledScope(!canExecute))
@@ -1205,13 +1389,15 @@ public class HairMeshDeleter : EditorWindow
         // プレビューによる一時Mesh差し替えを解除して元Meshに戻す
         RestoreDeletePreview();
 
+        Mesh newMesh = null;
+
         try
         {
             Mesh srcMesh = _ctx.SourceMesh;
             int oldVerts = srcMesh.vertexCount;
             int oldTris = _ctx.Triangles.Length;
 
-            Mesh newMesh = BuildCompactedMeshWithoutSelectedIslands(srcMesh, _ctx, _selectedIslands, _keepOriginalBounds);
+            newMesh = BuildCompactedMeshWithoutSelectedIslands(srcMesh, _ctx, _selectedIslands, _keepOriginalBounds);
             if (newMesh == null || newMesh.vertexCount == 0)
             {
                 if (newMesh != null) DestroyImmediate(newMesh);
@@ -1228,9 +1414,18 @@ public class HairMeshDeleter : EditorWindow
             AssetDatabase.SaveAssets();
 
             var savedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(meshAssetPath);
-            int newVerts = savedMesh.vertexCount;
-            int newTris = savedMesh.triangles.Length / 3;
+            if (savedMesh == null) savedMesh = newMesh;
 
+            int newVerts = savedMesh.vertexCount;
+            int newTris = 0;
+            int savedSubCount = Mathf.Max(1, savedMesh.subMeshCount);
+            for (int s = 0; s < savedSubCount; s++)
+            {
+                if (savedMesh.GetTopology(s) == MeshTopology.Triangles)
+                    newTris += (int)(savedMesh.GetIndexCount(s) / 3);
+            }
+
+            Undo.IncrementCurrentGroup();
             Undo.SetCurrentGroupName("Delete Hair Mesh Islands");
             int undoGroup = Undo.GetCurrentGroup();
 
@@ -1266,12 +1461,17 @@ public class HairMeshDeleter : EditorWindow
                 if (dupSmr != null)
                 {
                     dupSmr.sharedMesh = savedMesh;
+                    EditorUtility.SetDirty(dupSmr);
                     _activeRenderer = dupSmr;
                 }
                 else
                 {
                     var dupMf = dupGo.GetComponent<MeshFilter>();
-                    if (dupMf != null) dupMf.sharedMesh = savedMesh;
+                    if (dupMf != null)
+                    {
+                        dupMf.sharedMesh = savedMesh;
+                        EditorUtility.SetDirty(dupMf);
+                    }
                     _activeRenderer = dupGo.GetComponent<MeshRenderer>();
                 }
 
@@ -1282,6 +1482,7 @@ public class HairMeshDeleter : EditorWindow
                 }
 
                 _targetRootOrGo = dupGo;
+                CollectCandidateRenderers(dupGo, autoPickBestHair: false);
                 resultTargetGo = dupGo;
             }
 
@@ -1311,6 +1512,8 @@ public class HairMeshDeleter : EditorWindow
         }
         catch (Exception ex)
         {
+            if (newMesh != null && string.IsNullOrEmpty(AssetDatabase.GetAssetPath(newMesh)))
+                DestroyImmediate(newMesh);
             Debug.LogException(ex);
             SetStatus($"メッシュ保存中にエラーが発生しました: {ex.Message}", MessageType.Error);
         }
@@ -1339,13 +1542,34 @@ public class HairMeshDeleter : EditorWindow
                 deletedTriSet.Add(tIdx);
         }
 
-        // 2. サブメッシュごとに残る三角形を抽出し、使用されている頂点をマーク
-        var remainingSubMeshTris = new List<int>[subCount];
+        // 2. サブメッシュごとに残る三角形（および非三角形サブメッシュのインデックス）を抽出し、使用されている頂点をマーク
+        var remainingSubMeshIndices = new List<int>[subCount];
+        var subMeshTopologies = new MeshTopology[subCount];
         bool[] vertexUsed = new bool[oldVc];
         int globalTriCursor = 0;
+        int totalRemainingIndices = 0;
 
         for (int s = 0; s < subCount; s++)
         {
+            MeshTopology topo = srcMesh.GetTopology(s);
+            subMeshTopologies[s] = topo;
+
+            if (topo != MeshTopology.Triangles)
+            {
+                int[] origIndices = srcMesh.GetIndices(s);
+                var remainNonTri = new List<int>(origIndices.Length);
+                for (int i = 0; i < origIndices.Length; i++)
+                {
+                    int idx = origIndices[i];
+                    if (idx < 0 || idx >= oldVc) continue;
+                    remainNonTri.Add(idx);
+                    vertexUsed[idx] = true;
+                }
+                remainingSubMeshIndices[s] = remainNonTri;
+                totalRemainingIndices += remainNonTri.Count;
+                continue;
+            }
+
             int[] origTris = srcMesh.GetTriangles(s);
             var remain = new List<int>(origTris.Length);
 
@@ -1371,8 +1595,11 @@ public class HairMeshDeleter : EditorWindow
                 }
             }
 
-            remainingSubMeshTris[s] = remain;
+            remainingSubMeshIndices[s] = remain;
+            totalRemainingIndices += remain.Count;
         }
+
+        if (totalRemainingIndices == 0) return null;
 
         // 3. oldVertexIndex -> newVertexIndex のリマップテーブル作成
         int[] oldToNew = new int[oldVc];
@@ -1397,7 +1624,7 @@ public class HairMeshDeleter : EditorWindow
 
         var dst = new Mesh
         {
-            indexFormat = newVc >= 65536 ? IndexFormat.UInt32 : srcMesh.indexFormat
+            indexFormat = newVc >= 65535 ? IndexFormat.UInt32 : srcMesh.indexFormat
         };
 
         // 4. 頂点座標・法線・接線・頂点カラーのリマップ
@@ -1407,31 +1634,64 @@ public class HairMeshDeleter : EditorWindow
             dstVerts[nv] = srcVerts[newToOld[nv]];
         dst.vertices = dstVerts;
 
-        Vector3[] srcNorms = srcMesh.normals;
-        if (srcNorms != null && srcNorms.Length == oldVc)
+        bool hasNormals = srcMesh.HasVertexAttribute(VertexAttribute.Normal);
+        if (hasNormals)
         {
-            Vector3[] dstNorms = new Vector3[newVc];
-            for (int nv = 0; nv < newVc; nv++)
-                dstNorms[nv] = srcNorms[newToOld[nv]];
-            dst.normals = dstNorms;
+            Vector3[] srcNorms = srcMesh.normals;
+            if (srcNorms != null && srcNorms.Length == oldVc)
+            {
+                Vector3[] dstNorms = new Vector3[newVc];
+                for (int nv = 0; nv < newVc; nv++)
+                    dstNorms[nv] = srcNorms[newToOld[nv]];
+                dst.normals = dstNorms;
+            }
+            else
+            {
+                hasNormals = false;
+            }
         }
 
-        Vector4[] srcTans = srcMesh.tangents;
-        if (srcTans != null && srcTans.Length == oldVc)
+        bool hasTangents = srcMesh.HasVertexAttribute(VertexAttribute.Tangent);
+        if (hasTangents)
         {
-            Vector4[] dstTans = new Vector4[newVc];
-            for (int nv = 0; nv < newVc; nv++)
-                dstTans[nv] = srcTans[newToOld[nv]];
-            dst.tangents = dstTans;
+            Vector4[] srcTans = srcMesh.tangents;
+            if (srcTans != null && srcTans.Length == oldVc)
+            {
+                Vector4[] dstTans = new Vector4[newVc];
+                for (int nv = 0; nv < newVc; nv++)
+                    dstTans[nv] = srcTans[newToOld[nv]];
+                dst.tangents = dstTans;
+            }
+            else
+            {
+                hasTangents = false;
+            }
         }
 
-        Color32[] srcCols = srcMesh.colors32;
-        if (srcCols != null && srcCols.Length == oldVc)
+        if (srcMesh.HasVertexAttribute(VertexAttribute.Color))
         {
-            Color32[] dstCols = new Color32[newVc];
-            for (int nv = 0; nv < newVc; nv++)
-                dstCols[nv] = srcCols[newToOld[nv]];
-            dst.colors32 = dstCols;
+            if (srcMesh.GetVertexAttributeFormat(VertexAttribute.Color) == VertexAttributeFormat.Float32)
+            {
+                Color[] srcColsF = srcMesh.colors;
+                if (srcColsF != null && srcColsF.Length == oldVc)
+                {
+                    Color[] dstColsF = new Color[newVc];
+                    for (int nv = 0; nv < newVc; nv++)
+                        dstColsF[nv] = srcColsF[newToOld[nv]];
+                    dst.colors = dstColsF;
+                }
+            }
+            else
+            {
+                Color32[] srcCols = srcMesh.colors32;
+                if (srcCols != null && srcCols.Length == oldVc)
+                {
+                    Color32[] dstCols = new Color32[newVc];
+                    for (int nv = 0; nv < newVc; nv++)
+                        dstCols[nv] = srcCols[newToOld[nv]];
+                    dst.colors32 = dstCols;
+                }
+            }
         }
 
         // 5. 全8チャンネルの UV（2D / 3D / 4D 次元保持）のリマップ
@@ -1505,19 +1765,24 @@ public class HairMeshDeleter : EditorWindow
             for (int nv = 0; nv < newVc; nv++)
             {
                 int ov = newToOld[nv];
-                byte count = srcBonesPerVert[ov];
-                dstBonesPerVertArr[nv] = count;
                 int start = weightStartOffsets[ov];
-                for (int k = 0; k < count; k++)
+                byte count = srcBonesPerVert[ov];
+                byte actualCount = 0;
+                for (int k = 0; k < count && start + k < srcAllWeights.Length; k++)
                 {
                     dstWeightsList.Add(srcAllWeights[start + k]);
+                    actualCount++;
                 }
+                dstBonesPerVertArr[nv] = actualCount;
             }
 
-            using (var nativeBonesPerVert = new NativeArray<byte>(dstBonesPerVertArr, Allocator.Temp))
-            using (var nativeWeights = new NativeArray<BoneWeight1>(dstWeightsList.ToArray(), Allocator.Temp))
+            if (dstWeightsList.Count > 0)
             {
-                dst.SetBoneWeights(nativeBonesPerVert, nativeWeights);
+                using (var nativeBonesPerVert = new NativeArray<byte>(dstBonesPerVertArr, Allocator.Temp))
+                using (var nativeWeights = new NativeArray<BoneWeight1>(dstWeightsList.ToArray(), Allocator.Temp))
+                {
+                    dst.SetBoneWeights(nativeBonesPerVert, nativeWeights);
+                }
             }
         }
         else
@@ -1532,34 +1797,46 @@ public class HairMeshDeleter : EditorWindow
             }
         }
 
-        // 7. サブメッシュ三角形インデックスのリマップ
+        // 7. サブメッシュ三角形・インデックスのリマップ（空になったスロットも配列構成維持でマテリアルズレ防止）
         dst.subMeshCount = subCount;
         for (int s = 0; s < subCount; s++)
         {
-            var remain = remainingSubMeshTris[s];
-            int[] remappedTris = new int[remain.Count];
+            var remain = remainingSubMeshIndices[s];
+            int[] remappedIndices = new int[remain.Count];
             for (int i = 0; i < remain.Count; i++)
             {
-                remappedTris[i] = oldToNew[remain[i]];
+                remappedIndices[i] = oldToNew[remain[i]];
             }
-            dst.SetTriangles(remappedTris, s, false);
+
+            if (subMeshTopologies[s] == MeshTopology.Triangles)
+                dst.SetTriangles(remappedIndices, s, false);
+            else
+                dst.SetIndices(remappedIndices, subMeshTopologies[s], s, false);
         }
 
-        // 8. 全 BlendShape（マルチフレーム対応）の頂点デルタを新頂点インデックスへリマップして追加
+        // 8. 全 BlendShape（マルチフレーム対応・重複名ガード）の頂点デルタを新頂点インデックスへリマップして追加
         int bsCount = srcMesh.blendShapeCount;
         if (bsCount > 0)
         {
             var srcDV = new Vector3[oldVc];
-            var srcDN = new Vector3[oldVc];
-            var srcDT = new Vector3[oldVc];
+            var srcDN = hasNormals ? new Vector3[oldVc] : null;
+            var srcDT = hasTangents ? new Vector3[oldVc] : null;
 
             var dstDV = new Vector3[newVc];
-            var dstDN = new Vector3[newVc];
-            var dstDT = new Vector3[newVc];
+            var dstDN = hasNormals ? new Vector3[newVc] : null;
+            var dstDT = hasTangents ? new Vector3[newVc] : null;
+
+            var usedShapeNames = new HashSet<string>();
 
             for (int bi = 0; bi < bsCount; bi++)
             {
                 string shapeName = srcMesh.GetBlendShapeName(bi);
+                if (string.IsNullOrEmpty(shapeName)) shapeName = $"BlendShape_{bi}";
+                string uniqueName = shapeName;
+                int suffix = 1;
+                while (!usedShapeNames.Add(uniqueName))
+                    uniqueName = $"{shapeName}_{suffix++}";
+
                 int frameCount = srcMesh.GetBlendShapeFrameCount(bi);
 
                 for (int fi = 0; fi < frameCount; fi++)
@@ -1571,11 +1848,11 @@ public class HairMeshDeleter : EditorWindow
                     {
                         int ov = newToOld[nv];
                         dstDV[nv] = srcDV[ov];
-                        dstDN[nv] = srcDN[ov];
-                        dstDT[nv] = srcDT[ov];
+                        if (hasNormals) dstDN[nv] = srcDN[ov];
+                        if (hasTangents) dstDT[nv] = srcDT[ov];
                     }
 
-                    dst.AddBlendShapeFrame(shapeName, frameWeight, dstDV, dstDN, dstDT);
+                    dst.AddBlendShapeFrame(uniqueName, frameWeight, dstDV, dstDN, dstDT);
                 }
             }
         }

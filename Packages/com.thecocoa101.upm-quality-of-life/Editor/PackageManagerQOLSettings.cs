@@ -112,9 +112,10 @@ namespace PackageManagerQOL
             set
             {
                 EnsureLoaded();
-                if (s_FitMode == value) return;
-                s_FitMode = value;
-                EditorPrefs.SetInt(KeyFitMode, (int)value);
+                var clamped = (IconFitMode)Mathf.Clamp((int)value, 0, 2);
+                if (s_FitMode == clamped) return;
+                s_FitMode = clamped;
+                EditorPrefs.SetInt(KeyFitMode, (int)clamped);
                 NotifyChanged();
             }
         }
@@ -231,9 +232,10 @@ namespace PackageManagerQOL
             set
             {
                 EnsureLoaded();
-                if (s_PublisherSort == value) return;
-                s_PublisherSort = value;
-                EditorPrefs.SetInt(KeyPublisherSort, (int)value);
+                var clamped = (PublisherSortMode)Mathf.Clamp((int)value, 0, 2);
+                if (s_PublisherSort == clamped) return;
+                s_PublisherSort = clamped;
+                EditorPrefs.SetInt(KeyPublisherSort, (int)clamped);
                 NotifyChanged();
             }
         }
@@ -326,6 +328,72 @@ namespace PackageManagerQOL
             SettingsService.OpenUserPreferences("Preferences/Package Manager QOL");
         }
 
+        private static string s_FeedbackMessage;
+        private static double s_FeedbackExpireTime;
+        private static double s_NextStatsRefreshTime;
+        private static int s_CachedMemIcons;
+        private static int s_CachedHeroIcons;
+        private static int s_CachedDiskFiles;
+        private static long s_CachedDiskBytes;
+
+        private static readonly GUIContent s_EnableContent = new GUIContent(
+            "Enable QOL Enhancement",
+            "Master toggle for all Package Manager QOL UI enhancements.");
+        private static readonly GUIContent s_IconSizeContent = new GUIContent(
+            "Icon Size (px)",
+            "Square preview icon size in Package Manager list rows.");
+        private static readonly GUIContent s_FitModeContent = new GUIContent(
+            "Icon Aspect Fit",
+            "Auto/Crop fills the square thumbnail cleanly; Fit letterboxes the full image.");
+        private static readonly GUIContent s_ShowUpmIconsContent = new GUIContent(
+            "Show UPM Package Icons",
+            "Display icons from .icon.png, package.json, local assets, or built-in Unity Editor icons.");
+        private static readonly GUIContent s_ShowFallbackBadgesContent = new GUIContent(
+            "Show 2-Letter Badges (Fallback)",
+            "Generate color-coded 2-letter monogram badges when no icon is available.");
+        private static readonly GUIContent s_MultiLineContent = new GUIContent(
+            "Multi-line Package Names",
+            "Wrap long package names across multiple lines instead of truncating on one line.");
+        private static readonly GUIContent s_MaxLinesContent = new GUIContent(
+            "Max Name Lines",
+            "Maximum number of lines for wrapped package names.");
+        private static readonly GUIContent s_PublisherSortContent = new GUIContent(
+            "Publisher Sort",
+            "Sort packages by Publisher name (with products sorted A-Z inside each publisher).");
+        private static readonly GUIContent s_OverviewHeroContent = new GUIContent(
+            "Show 1st Image in Overview",
+            "Show the first Images-tab preview at the top of the Overview tab (click to jump to Images).");
+        private static readonly GUIContent s_UnityVerBadgeContent = new GUIContent(
+            "Unity Version Check",
+            "Show compatibility badge comparing supported Unity versions against this project.");
+        private static readonly GUIContent s_RpBadgeContent = new GUIContent(
+            "RP Check (Incomplete)",
+            "Experimental: inspect package metadata and description for BiRP / URP / HDRP compatibility.");
+        private static readonly GUIContent s_MaxMemCacheContent = new GUIContent(
+            "Max Cached Icons in RAM",
+            "Maximum number of downsampled preview icons kept in GPU/RAM LRU cache.");
+
+        private static void RefreshCacheStatsIfNeeded(bool force)
+        {
+            double now = EditorApplication.timeSinceStartup;
+            if (!force && now < s_NextStatsRefreshTime) return;
+            s_NextStatsRefreshTime = now + 2.0;
+            PackageIconProvider.GetCacheStats(out s_CachedMemIcons, out s_CachedHeroIcons, out s_CachedDiskFiles, out s_CachedDiskBytes);
+        }
+
+        private static string FormatBytesShort(long bytes)
+        {
+            if (bytes < 1024L) return bytes + " B";
+            if (bytes < 1024L * 1024L) return (bytes / 1024f).ToString("0.0") + " KB";
+            return (bytes / (1024f * 1024f)).ToString("0.00") + " MB";
+        }
+
+        private static void SetFeedback(string message)
+        {
+            s_FeedbackMessage = message;
+            s_FeedbackExpireTime = EditorApplication.timeSinceStartup + 4.0;
+        }
+
         [SettingsProvider]
         private static SettingsProvider CreateSettingsProvider()
         {
@@ -334,24 +402,26 @@ namespace PackageManagerQOL
                 label = "Package Manager QOL",
                 keywords = new HashSet<string>(new[]
                 {
-                    "Package", "Package Manager", "UPM", "Icon", "Preview", "Thumbnail", "Multi-line", "QOL"
+                    "Package", "Package Manager", "UPM", "Icon", "Preview", "Thumbnail",
+                    "Multi-line", "QOL", "Publisher", "Sort", "Bulk", "Import", "Queue",
+                    "Compatibility", "Render Pipeline", "Cache", "Cocoa"
                 }),
                 guiHandler = _ =>
                 {
                     EditorGUILayout.Space(6);
                     EditorGUILayout.LabelField("Package Manager QOL", EditorStyles.boldLabel);
                     EditorGUILayout.HelpBox(
-                        "Enhances the Unity Package Manager with preview icons, multi-line package names, Overview hero previews, and Unity version compatibility indicators. Editor-only extension with zero impact on game builds.",
+                        "Enhances the Unity Package Manager with preview icons, multi-line package names, Overview hero previews, Unity version compatibility indicators, Publisher sorting, and Bulk Silent Import. Editor-only extension with zero impact on game builds.",
                         MessageType.Info);
                     EditorGUILayout.Space(4);
 
-                    Enabled = EditorGUILayout.Toggle("Enable QOL Enhancement", Enabled);
+                    Enabled = EditorGUILayout.Toggle(s_EnableContent, Enabled);
 
                     using (new EditorGUI.DisabledScope(!Enabled))
                     {
                         EditorGUILayout.Space(4);
                         EditorGUILayout.LabelField("Preview Icons", EditorStyles.boldLabel);
-                        IconSize = EditorGUILayout.IntSlider("Icon Size (px)", IconSize, MinIconSize, MaxIconSize);
+                        IconSize = EditorGUILayout.IntSlider(s_IconSizeContent, IconSize, MinIconSize, MaxIconSize);
 
                         EditorGUILayout.BeginHorizontal();
                         EditorGUILayout.PrefixLabel("Size Presets");
@@ -361,44 +431,94 @@ namespace PackageManagerQOL
                         if (GUILayout.Button("72px")) IconSize = 72;
                         EditorGUILayout.EndHorizontal();
 
-                        FitMode = (IconFitMode)EditorGUILayout.EnumPopup("Icon Aspect Fit", FitMode);
-                        ShowUpmIcons = EditorGUILayout.Toggle("Show UPM Package Icons", ShowUpmIcons);
-                        ShowFallbackBadges = EditorGUILayout.Toggle("Show 2-Letter Badges (Fallback)", ShowFallbackBadges);
+                        FitMode = (IconFitMode)EditorGUILayout.EnumPopup(s_FitModeContent, FitMode);
+                        ShowUpmIcons = EditorGUILayout.Toggle(s_ShowUpmIconsContent, ShowUpmIcons);
+                        ShowFallbackBadges = EditorGUILayout.Toggle(s_ShowFallbackBadgesContent, ShowFallbackBadges);
 
                         EditorGUILayout.Space(6);
                         EditorGUILayout.LabelField("Package Names", EditorStyles.boldLabel);
-                        MultiLineNames = EditorGUILayout.Toggle("Multi-line Package Names", MultiLineNames);
+                        MultiLineNames = EditorGUILayout.Toggle(s_MultiLineContent, MultiLineNames);
                         using (new EditorGUI.DisabledScope(!MultiLineNames))
                         {
-                            MaxNameLines = EditorGUILayout.IntSlider("Max Name Lines", MaxNameLines, 2, 4);
+                            MaxNameLines = EditorGUILayout.IntSlider(s_MaxLinesContent, MaxNameLines, 2, 4);
                         }
 
                         EditorGUILayout.Space(6);
                         EditorGUILayout.LabelField("Sorting", EditorStyles.boldLabel);
-                        PublisherSort = (PublisherSortMode)EditorGUILayout.EnumPopup("Publisher Sort", PublisherSort);
+                        PublisherSort = (PublisherSortMode)EditorGUILayout.EnumPopup(s_PublisherSortContent, PublisherSort);
 
                         EditorGUILayout.Space(6);
                         EditorGUILayout.LabelField("Overview & Details", EditorStyles.boldLabel);
-                        ShowOverviewHeroImage = EditorGUILayout.Toggle("Show 1st Image in Overview", ShowOverviewHeroImage);
-                        ShowUnityVersionBadge = EditorGUILayout.Toggle("Unity Version Check", ShowUnityVersionBadge);
-                        ShowRenderPipelineBadge = EditorGUILayout.Toggle("RP Check (Incomplete)", ShowRenderPipelineBadge);
+                        ShowOverviewHeroImage = EditorGUILayout.Toggle(s_OverviewHeroContent, ShowOverviewHeroImage);
+                        ShowUnityVersionBadge = EditorGUILayout.Toggle(s_UnityVerBadgeContent, ShowUnityVersionBadge);
+                        ShowRenderPipelineBadge = EditorGUILayout.Toggle(s_RpBadgeContent, ShowRenderPipelineBadge);
 
                         EditorGUILayout.Space(6);
                         EditorGUILayout.LabelField("Memory & Cache", EditorStyles.boldLabel);
-                        MaxMemoryCacheCount = EditorGUILayout.IntSlider("Max Cached Icons in RAM", MaxMemoryCacheCount, 64, 1024);
+                        MaxMemoryCacheCount = EditorGUILayout.IntSlider(s_MaxMemCacheContent, MaxMemoryCacheCount, 64, 1024);
+
+                        RefreshCacheStatsIfNeeded(force: false);
+                        EditorGUILayout.LabelField(
+                            "Current Cache",
+                            $"RAM: {s_CachedMemIcons} icons, {s_CachedHeroIcons} hero previews  |  Disk: {s_CachedDiskFiles} files ({FormatBytesShort(s_CachedDiskBytes)})",
+                            EditorStyles.miniLabel);
+                    }
+
+                    if (PackageBulkImporter.IsRunning || PackageBulkImporter.CanRetryFailed)
+                    {
+                        EditorGUILayout.Space(6);
+                        EditorGUILayout.LabelField("Bulk Silent Import", EditorStyles.boldLabel);
+                        if (PackageBulkImporter.IsRunning)
+                        {
+                            EditorGUILayout.HelpBox(PackageBulkImporter.StatusSummary, MessageType.Info);
+                            if (GUILayout.Button("Cancel Bulk Import"))
+                            {
+                                PackageBulkImporter.Cancel();
+                                SetFeedback("Bulk silent import cancelled.");
+                            }
+                        }
+                        else if (PackageBulkImporter.CanRetryFailed)
+                        {
+                            EditorGUILayout.HelpBox(
+                                $"Last bulk import has {PackageBulkImporter.LastFailedCount} failed/cancelled item(s).",
+                                MessageType.Warning);
+                            EditorGUILayout.BeginHorizontal();
+                            if (GUILayout.Button($"Retry Failed ({PackageBulkImporter.LastFailedCount})"))
+                            {
+                                PackageBulkImporter.RetryFailed();
+                            }
+                            if (GUILayout.Button("Clear History"))
+                            {
+                                PackageBulkImporter.ClearHistory();
+                            }
+                            EditorGUILayout.EndHorizontal();
+                        }
                     }
 
                     EditorGUILayout.Space(8);
                     EditorGUILayout.BeginHorizontal();
+                    if (GUILayout.Button("Open Package Manager"))
+                    {
+                        EditorApplication.ExecuteMenuItem("Window/Package Manager");
+                    }
                     if (GUILayout.Button("Clear Icon Cache"))
                     {
                         RequestCacheClear();
+                        RefreshCacheStatsIfNeeded(force: true);
+                        SetFeedback("Icon and publisher cache cleared.");
                     }
                     if (GUILayout.Button("Reset to Defaults"))
                     {
                         ResetToDefaults();
+                        SetFeedback("Settings reset to defaults.");
                     }
                     EditorGUILayout.EndHorizontal();
+
+                    if (!string.IsNullOrEmpty(s_FeedbackMessage) && EditorApplication.timeSinceStartup < s_FeedbackExpireTime)
+                    {
+                        EditorGUILayout.Space(4);
+                        EditorGUILayout.HelpBox(s_FeedbackMessage, MessageType.None);
+                    }
                 }
             };
         }

@@ -1,7 +1,7 @@
 {
   "name": "com.thecocoa101.skinned-mesh-updater",
   "displayName": "Skinned Mesh Updater",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "unity": "2022.3",
   "description": "Blender 等で再エクスポートしたメッシュの座標軸・スケール・原点・ボーン順・バインドポーズズレを自動補正して差し替えるエディタ拡張ツール（Cocoa's Toolbox）",
   "author": {

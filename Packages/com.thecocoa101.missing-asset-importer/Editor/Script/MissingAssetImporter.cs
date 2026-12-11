@@ -2,17 +2,20 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEditorInternal;
 using UnityEngine;
 using UnityEngine.Serialization;
+using Debug = UnityEngine.Debug;
 
 /// <summary>
 /// Missing Asset Importer — Cocoa's Toolbox
@@ -34,19 +37,19 @@ public class MissingAssetImporter : EditorWindow
     private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
     private static readonly Regex GuidRegex = new Regex(
-        @"[\""']?guid[\""']?\s*:\s*[\""']?([0-9a-fA-F]{32})[\""']?",
+        @"(?<![a-zA-Z0-9_])(?:\\*[\""'])?(?:guid|GUID)(?:\\*[\""'])?\s*:\s*(?:\\*[\""'])?([0-9a-fA-F]{32})(?![0-9a-fA-F])",
         RegexOptions.Compiled);
 
     private static readonly Regex MetaOwnGuidRegex = new Regex(
-        @"\bguid:\s*([0-9a-fA-F]{32})\b",
-        RegexOptions.Compiled);
+        @"^guid:\s*([0-9a-fA-F]{32})\b",
+        RegexOptions.Compiled | RegexOptions.Multiline);
 
     private static readonly Regex MissingPrefabNameGuidRegex = new Regex(
         @"Missing Prefab with guid:\s*([0-9a-fA-F]{32})",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex ShaderIncludeRegex = new Regex(
-        @"^\s*#include\s+\""([^\""]+)\""",
+        @"^\s*#include(?:_with_pragmas)?\s+\""([^\""]+)\""",
         RegexOptions.Compiled | RegexOptions.Multiline);
 
     private static readonly Regex YamlDocHeaderRegex = new Regex(
@@ -55,6 +58,14 @@ public class MissingAssetImporter : EditorWindow
 
     private static readonly Regex YamlPrefabInstanceRefRegex = new Regex(
         @"m_PrefabInstance:\s*\{\s*fileID:\s*(-?\d+)\s*\}",
+        RegexOptions.Compiled);
+
+    private static readonly Regex YamlComponentRefRegex = new Regex(
+        @"-\s*component:\s*\{\s*fileID:\s*(-?\d+)\s*\}",
+        RegexOptions.Compiled);
+
+    private static readonly Regex YamlAddedObjectRefRegex = new Regex(
+        @"addedObject:\s*\{\s*fileID:\s*(-?\d+)\s*\}",
         RegexOptions.Compiled);
 
     private static readonly HashSet<string> BinaryMediaExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -74,7 +85,14 @@ public class MissingAssetImporter : EditorWindow
 
     private static readonly HashSet<string> JsonGuidExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        ".shadergraph", ".shadersubgraph", ".vfx"
+        ".shadergraph", ".shadersubgraph", ".vfx", ".asmdef", ".asmref"
+    };
+
+    private static readonly HashSet<string> WindowsReservedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
     };
 
     // ─────────────────────────────────────────────────────────
@@ -113,6 +131,7 @@ public class MissingAssetImporter : EditorWindow
     {
         public string Guid;
         public string ReferrerInfo;
+        public bool IsDirect = true;
     }
 
     [Serializable]
@@ -148,6 +167,29 @@ public class MissingAssetImporter : EditorWindow
         public Dictionary<string, SourceAssetEntry> AssetsByGuid = new Dictionary<string, SourceAssetEntry>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> GuidByAssetFullPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, SourcePackageEntry> PackagesByGuid = new Dictionary<string, SourcePackageEntry>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, SourcePackageEntry> PackagesByRelPath = new Dictionary<string, SourcePackageEntry>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, SourcePackageEntry> PackagesByName = new Dictionary<string, SourcePackageEntry>(StringComparer.OrdinalIgnoreCase);
+        public int SkippedDirectoryCount;
+    }
+
+    private sealed class ProgressTracker
+    {
+        private const long UpdateIntervalMs = 60;
+        private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
+        private long _lastUpdateMs = -UpdateIntervalMs;
+
+        public void Report(string info, float progress, bool force = false)
+        {
+            long elapsed = _stopwatch.ElapsedMilliseconds;
+            if (!force && elapsed - _lastUpdateMs < UpdateIntervalMs)
+                return;
+
+            _lastUpdateMs = elapsed;
+            if (EditorUtility.DisplayCancelableProgressBar("Missing Asset Importer", info, Mathf.Clamp01(progress)))
+            {
+                throw new OperationCanceledException();
+            }
+        }
     }
 
     private class UnityPackageItemEntry
@@ -192,6 +234,13 @@ public class MissingAssetImporter : EditorWindow
 
     // 元プロジェクトのインデックスキャッシュ（メモリ常駐）
     private static SourceProjectIndex _cachedIndex;
+
+    // OnGUI での過剰なディスク I/O を防ぐためのソース検証キャッシュ
+    [NonSerialized] private string _validatedInputSnapshot;
+    [NonSerialized] private double _lastValidationTime = -10.0;
+    [NonSerialized] private bool _lastValidationOk;
+    [NonSerialized] private string _lastValidatedRoot;
+    [NonSerialized] private string _lastValidationError;
 
     // GUIStyle キャッシュ
     private GUIStyle _getButtonStyle;
@@ -240,7 +289,31 @@ public class MissingAssetImporter : EditorWindow
         {
             _sourceProjectInput = EditorPrefs.GetString(PREF_KEY_SOURCE_PATH, "");
         }
+        InvalidateSourceValidationCache();
         RefreshTargetReferenceIfNeeded();
+    }
+
+    private void InvalidateSourceValidationCache()
+    {
+        _validatedInputSnapshot = null;
+        _lastValidationTime = -10.0;
+    }
+
+    private bool GetCachedSourceProjectValidation(out string resolvedRoot, out string validationError)
+    {
+        double now = EditorApplication.timeSinceStartup;
+        if (_validatedInputSnapshot == null ||
+            !string.Equals(_validatedInputSnapshot, _sourceProjectInput ?? "", StringComparison.Ordinal) ||
+            (now - _lastValidationTime) > 2.0)
+        {
+            _lastValidationOk = TryValidateSourceProject(_sourceProjectInput, out _lastValidatedRoot, out _, out _lastValidationError);
+            _validatedInputSnapshot = _sourceProjectInput ?? "";
+            _lastValidationTime = now;
+        }
+
+        resolvedRoot = _lastValidatedRoot;
+        validationError = _lastValidationError;
+        return _lastValidationOk;
     }
 
     /// <summary>
@@ -265,14 +338,26 @@ public class MissingAssetImporter : EditorWindow
         EditorApplication.delayCall += RunPendingReimportsIfReady;
     }
 
+    private static string StripUnityPackageExtension(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return "";
+        string fileName = Path.GetFileName(name);
+        const string ext = ".unitypackage";
+        if (fileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+        {
+            return fileName.Substring(0, fileName.Length - ext.Length);
+        }
+        return fileName;
+    }
+
     private static bool IsMatchingPendingPackage(string packageName)
     {
         string expected = SessionState.GetString(SESSION_PENDING_PACKAGE_NAME, "");
         if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(packageName))
             return false;
 
-        string expectedBase = Path.GetFileNameWithoutExtension(expected);
-        string incomingBase = Path.GetFileNameWithoutExtension(packageName);
+        string expectedBase = StripUnityPackageExtension(expected);
+        string incomingBase = StripUnityPackageExtension(packageName);
         return string.Equals(expectedBase, incomingBase, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -482,7 +567,7 @@ public class MissingAssetImporter : EditorWindow
                     "参照元となる元プロジェクトのルートフォルダ（または Assets フォルダ）を選択してください。",
                     MessageType.None);
             }
-            else if (!TryValidateSourceProject(_sourceProjectInput, out string resolvedRoot, out _, out string validationError))
+            else if (!GetCachedSourceProjectValidation(out string resolvedRoot, out string validationError))
             {
                 EditorGUILayout.HelpBox(validationError, MessageType.Warning);
             }
@@ -493,7 +578,7 @@ public class MissingAssetImporter : EditorWindow
                     string projectName = Path.GetFileName(resolvedRoot.TrimEnd('/', '\\'));
                     bool isCached = _cachedIndex != null && PathsEqual(_cachedIndex.ProjectRoot, resolvedRoot);
                     string cacheNote = isCached
-                        ? $"✓ 認識済み: {projectName} （インデックス済み: {_cachedIndex.AssetsByGuid.Count} 件）"
+                        ? $"✓ 認識済み: {projectName} （Assets: {_cachedIndex.AssetsByGuid.Count} 件 / Packages: {_cachedIndex.PackagesByGuid.Count} 件）"
                         : $"✓ 認識済み: {projectName}";
 
                     EditorGUILayout.LabelField(cacheNote, EditorStyles.miniLabel);
@@ -501,6 +586,7 @@ public class MissingAssetImporter : EditorWindow
                     if (isCached && GUILayout.Button("再読込", EditorStyles.miniButton, GUILayout.Width(56f)))
                     {
                         _cachedIndex = null;
+                        InvalidateSourceValidationCache();
                         SetStatus("元プロジェクトのインデックスキャッシュをクリアしました。次回 GET 時に再走査します。", MessageType.Info);
                     }
                 }
@@ -575,8 +661,8 @@ public class MissingAssetImporter : EditorWindow
 
         try
         {
-            string full = Path.GetFullPath(_targetAssetPath);
-            if (File.Exists(full))
+            string full = GetCurrentProjectFullPath(_targetAssetPath);
+            if (!string.IsNullOrEmpty(full) && File.Exists(full))
             {
                 _targetObject = AssetDatabase.LoadMainAssetAtPath(_targetAssetPath);
             }
@@ -742,8 +828,8 @@ public class MissingAssetImporter : EditorWindow
                         string abs = EditorUtility.OpenFolderPanel("保存先フォルダを選択", Application.dataPath, "");
                         if (!string.IsNullOrEmpty(abs))
                         {
-                            string dataPath = Application.dataPath.Replace('\\', '/');
-                            string normAbs = abs.Replace('\\', '/');
+                            string dataPath = Application.dataPath.Replace('\\', '/').TrimEnd('/');
+                            string normAbs = abs.Replace('\\', '/').TrimEnd('/');
                             if (normAbs.Equals(dataPath, StringComparison.OrdinalIgnoreCase))
                             {
                                 _customDestFolder = "Assets";
@@ -760,14 +846,21 @@ public class MissingAssetImporter : EditorWindow
                         }
                     }
                 }
+
+                if (!TryNormalizeCustomDestFolder(_customDestFolder, out _, out string destErr))
+                {
+                    EditorGUILayout.HelpBox(destErr, MessageType.Warning);
+                }
             }
         }
     }
 
     private bool DrawGetButtonSection()
     {
-        bool validSource = TryValidateSourceProject(_sourceProjectInput, out _, out _, out _);
-        bool canGet = validSource && _targetObject != null && !EditorApplication.isCompiling;
+        bool validSource = GetCachedSourceProjectValidation(out _, out _);
+        bool validDest = _destMode != DestinationMode.CustomFolder ||
+                         TryNormalizeCustomDestFolder(_customDestFolder, out _, out _);
+        bool canGet = validSource && validDest && _targetObject != null && !EditorApplication.isCompiling;
 
         bool clicked = false;
         using (new EditorGUI.DisabledScope(!canGet))
@@ -788,8 +881,27 @@ public class MissingAssetImporter : EditorWindow
 
     private void DrawResultsSection()
     {
+        int importedCount = _importedRecords != null ? _importedRecords.Count : 0;
+        int pkgCount = _packageWarnings != null ? _packageWarnings.Count : 0;
+        int unresolvedCount = _unresolvedRecords != null ? _unresolvedRecords.Count : 0;
+
+        if (importedCount > 0 || pkgCount > 0 || unresolvedCount > 0)
+        {
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                string summaryLabel = $"解析結果: 検出 {importedCount} 件 / パッケージ不足 {pkgCount} 件 / 未解決 {unresolvedCount} 件";
+                EditorGUILayout.LabelField(summaryLabel, EditorStyles.miniBoldLabel, GUILayout.MinWidth(40f), GUILayout.ExpandWidth(true));
+
+                if (GUILayout.Button("レポートコピー", EditorStyles.miniButton, GUILayout.Width(86f)))
+                {
+                    CopyResultsReportToClipboard();
+                }
+            }
+            EditorGUILayout.Space(2f);
+        }
+
         // 1. 検出・追加対象のアセット一覧
-        if (_importedRecords != null && _importedRecords.Count > 0)
+        if (importedCount > 0)
         {
             string sectionLabel = _lastPackageImported
                 ? $"追加されたアセット ({_importedRecords.Count} 件)"
@@ -891,7 +1003,11 @@ public class MissingAssetImporter : EditorWindow
                             if (!string.IsNullOrEmpty(pkg.Version))
                                 title += $" v{pkg.Version}";
 
-                            EditorGUILayout.LabelField($"• {title}  [{pkg.ReferenceCount} 件]", EditorStyles.miniBoldLabel, GUILayout.MinWidth(40f), GUILayout.ExpandWidth(true));
+                            string sampleTooltip = (pkg.SampleAssets != null && pkg.SampleAssets.Count > 0)
+                                ? "参照アセット例:\n" + string.Join("\n", pkg.SampleAssets)
+                                : pkg.PackageName;
+                            var pkgContent = new GUIContent($"• {title}  [{pkg.ReferenceCount} 件]", sampleTooltip);
+                            EditorGUILayout.LabelField(pkgContent, EditorStyles.miniBoldLabel, GUILayout.MinWidth(40f), GUILayout.ExpandWidth(true));
 
                             if (GUILayout.Button("IDコピー", EditorStyles.miniButton, GUILayout.Width(60f)))
                             {
@@ -905,11 +1021,11 @@ public class MissingAssetImporter : EditorWindow
         }
 
         // 3. 元プロジェクト内でも見つからなかった参照
-        if (_unresolvedRecords != null && _unresolvedRecords.Count > 0)
+        if (unresolvedCount > 0)
         {
             EditorGUILayout.Space(4f);
             _foldUnresolved = EditorGUILayout.Foldout(
-                _foldUnresolved, $"元プロジェクト内でも見つからない参照 ({_unresolvedRecords.Count} 件)", true);
+                _foldUnresolved, $"元プロジェクト内でも見つからない参照 ({unresolvedCount} 件)", true);
 
             if (_foldUnresolved)
             {
@@ -917,11 +1033,72 @@ public class MissingAssetImporter : EditorWindow
                 {
                     foreach (var un in _unresolvedRecords)
                     {
-                        EditorGUILayout.LabelField($"• {un.ReferrerInfo}  (GUID: {un.Guid})", RichMiniStyle);
+                        using (new EditorGUILayout.HorizontalScope())
+                        {
+                            var content = new GUIContent(
+                                $"• {un.ReferrerInfo}  (GUID: {un.Guid})",
+                                $"参照元: {un.ReferrerInfo}\nGUID: {un.Guid}");
+                            EditorGUILayout.LabelField(content, RichMiniStyle, GUILayout.MinWidth(40f), GUILayout.ExpandWidth(true));
+
+                            string unTag = un.IsDirect ? "[直接]" : "[依存]";
+                            GUILayout.Label(unTag, BadgeStyle, GUILayout.Width(42f));
+
+                            if (GUILayout.Button("GUIDコピー", EditorStyles.miniButton, GUILayout.Width(70f)))
+                            {
+                                EditorGUIUtility.systemCopyBuffer = un.Guid;
+                                SetStatus($"GUID '{un.Guid}' をクリップボードにコピーしました。", MessageType.Info);
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    private void CopyResultsReportToClipboard()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("=== Missing Asset Importer Report ===");
+        sb.AppendLine($"Target: {(_targetObject != null ? _targetObject.name : _targetAssetPath)}");
+        sb.AppendLine($"Source: {_sourceProjectInput}");
+        sb.AppendLine($"Found: {_importedRecords.Count}, Missing Packages: {_packageWarnings.Count}, Unresolved: {_unresolvedRecords.Count}");
+
+        if (_importedRecords.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("[Found Assets]");
+            foreach (var rec in _importedRecords)
+            {
+                string tag = rec.IsDirect ? "Direct" : "Transitive";
+                string renamed = rec.RenamedForConflict ? " [Renamed]" : "";
+                sb.AppendLine($"- [{tag}]{renamed} {rec.DestAssetPath} (GUID: {rec.Guid})");
+            }
+        }
+
+        if (_packageWarnings.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("[Missing Packages]");
+            foreach (var pkg in _packageWarnings)
+            {
+                string ver = string.IsNullOrEmpty(pkg.Version) ? "" : $" v{pkg.Version}";
+                sb.AppendLine($"- {pkg.PackageName}{ver} ({pkg.DisplayName}) [{pkg.ReferenceCount} refs]");
+            }
+        }
+
+        if (_unresolvedRecords.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("[Unresolved GUIDs]");
+            foreach (var un in _unresolvedRecords)
+            {
+                string tag = un.IsDirect ? "Direct" : "Transitive";
+                sb.AppendLine($"- [{tag}] {un.Guid} <- {un.ReferrerInfo}");
+            }
+        }
+
+        EditorGUIUtility.systemCopyBuffer = sb.ToString();
+        SetStatus("解析レポートをクリップボードにコピーしました。", MessageType.Info);
     }
 
     // ─────────────────────────────────────────────────────────
@@ -942,6 +1119,7 @@ public class MissingAssetImporter : EditorWindow
         _lastPackageImported = false;
 
         RefreshTargetReferenceIfNeeded();
+        InvalidateSourceValidationCache();
 
         if (!TryValidateSourceProject(_sourceProjectInput, out string srcProjectRoot, out string srcAssetsRoot, out string err))
         {
@@ -955,34 +1133,37 @@ public class MissingAssetImporter : EditorWindow
             return;
         }
 
-        if (_destMode == DestinationMode.CustomFolder && !IsValidCustomDestFolder(_customDestFolder))
+        if (_destMode == DestinationMode.CustomFolder)
         {
-            SetStatus("保存先フォルダは 'Assets' から始まる有効なパスを指定してください。", MessageType.Warning);
-            return;
+            if (!TryNormalizeCustomDestFolder(_customDestFolder, out string normalizedDestFolder, out string destErr))
+            {
+                SetStatus(destErr, MessageType.Warning);
+                return;
+            }
+            _customDestFolder = normalizedDestFolder;
         }
 
         string packagePathToOpen = null;
+        var progress = new ProgressTracker();
 
         try
         {
             // 1. 元プロジェクトの GUID インデックス取得（未構築なら構築）
-            SourceProjectIndex index = GetOrBuildSourceIndex(srcProjectRoot, srcAssetsRoot);
+            SourceProjectIndex index = GetOrBuildSourceIndex(srcProjectRoot, srcAssetsRoot, progress);
 
             var allImportedByGuid = new Dictionary<string, ImportedRecord>(StringComparer.OrdinalIgnoreCase);
             var allPackageHits = new Dictionary<string, PackageWarningRecord>(StringComparer.OrdinalIgnoreCase);
             var allUnresolved = new Dictionary<string, UnresolvedRecord>(StringComparer.OrdinalIgnoreCase);
             var allAffectedCurrentPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            EditorUtility.DisplayProgressBar(
-                "Missing Asset Importer",
-                "Missing 参照を解析しています...",
-                0.25f);
+            progress.Report("Missing 参照を解析しています...", 0.35f, force: true);
 
             // 2. 現在プロジェクトの Target Prefab から Missing GUID を収集
             CollectMissingFromTarget(
                 _targetObject,
                 _scanExistingDependencies,
                 index,
+                progress,
                 out Dictionary<string, HashSet<string>> missingGuidReferrers,
                 out Dictionary<string, string> missingGuidContext,
                 out HashSet<string> targetAssetPaths);
@@ -990,10 +1171,7 @@ public class MissingAssetImporter : EditorWindow
             foreach (var tp in targetAssetPaths)
                 allAffectedCurrentPaths.Add(tp);
 
-            EditorUtility.DisplayProgressBar(
-                "Missing Asset Importer",
-                "元プロジェクトから不足アセットを収集しています...",
-                0.45f);
+            progress.Report("元プロジェクトから不足アセットを収集しています...", 0.55f, force: true);
 
             // 3. 元プロジェクト内で解決 ＆ 連鎖依存アセットを収集
             ResolveInSourceProject(
@@ -1001,6 +1179,7 @@ public class MissingAssetImporter : EditorWindow
                 missingGuidContext,
                 index,
                 _includeTransitiveDeps,
+                progress,
                 out List<(SourceAssetEntry entry, bool isDirect)> resolvedToPackage,
                 allPackageHits,
                 allUnresolved);
@@ -1021,6 +1200,7 @@ public class MissingAssetImporter : EditorWindow
                 packagePathToOpen = BuildUnityPackageFromSource(
                     resolvedToPackage,
                     index,
+                    progress,
                     allImportedByGuid,
                     allAffectedCurrentPaths);
 
@@ -1040,14 +1220,21 @@ public class MissingAssetImporter : EditorWindow
                 .ToList();
 
             _unresolvedRecords = allUnresolved.Values
-                .OrderBy(u => u.ReferrerInfo, StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(u => u.IsDirect)
+                .ThenBy(u => u.ReferrerInfo, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             _foldImported = _importedRecords.Count > 0;
             _foldPackages = _packageWarnings.Count > 0;
+            _foldUnresolved = _unresolvedRecords.Count > 0 && _importedRecords.Count == 0;
 
             // 6. ステータスメッセージ生成
             BuildCompletionStatus();
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus("処理をキャンセルしました。", MessageType.Info);
+            packagePathToOpen = null;
         }
         catch (Exception ex)
         {
@@ -1072,7 +1259,7 @@ public class MissingAssetImporter : EditorWindow
         if (string.IsNullOrEmpty(packagePath) || !File.Exists(packagePath))
             return;
 
-        string pkgName = Path.GetFileNameWithoutExtension(packagePath);
+        string pkgName = StripUnityPackageExtension(packagePath);
         string joinedPaths = affectedPaths != null
             ? string.Join("\n", affectedPaths.Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.OrdinalIgnoreCase))
             : "";
@@ -1161,6 +1348,7 @@ public class MissingAssetImporter : EditorWindow
 
         _sourceProjectInput = cleaned;
         EditorPrefs.SetString(PREF_KEY_SOURCE_PATH, _sourceProjectInput);
+        InvalidateSourceValidationCache();
     }
 
     private static string CleanPathInput(string raw)
@@ -1177,6 +1365,11 @@ public class MissingAssetImporter : EditorWindow
         try
         {
             string full = Path.GetFullPath(path);
+            string root = Path.GetPathRoot(full);
+            if (!string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+            {
+                full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
             if (!Directory.Exists(full)) return false;
 
             // ルート直下に Assets がある場合
@@ -1188,10 +1381,10 @@ public class MissingAssetImporter : EditorWindow
             }
 
             // ユーザーが誤って Assets フォルダ自体を選択した場合
-            string dirName = Path.GetFileName(full.TrimEnd('/', '\\'));
+            string dirName = Path.GetFileName(full);
             if (string.Equals(dirName, "Assets", StringComparison.OrdinalIgnoreCase))
             {
-                DirectoryInfo parent = Directory.GetParent(full.TrimEnd('/', '\\'));
+                DirectoryInfo parent = Directory.GetParent(full);
                 if (parent != null && Directory.Exists(parent.FullName))
                 {
                     projectRoot = parent.FullName;
@@ -1238,27 +1431,42 @@ public class MissingAssetImporter : EditorWindow
 
         assetsRoot = Path.Combine(projectRoot, "Assets");
 
-        string currentProjectRoot = Directory.GetParent(Application.dataPath)?.FullName ?? "";
+        // 有効な Unity プロジェクトか確認（ProjectSettings または Packages が存在すること）
+        bool hasProjectSettings = Directory.Exists(Path.Combine(projectRoot, "ProjectSettings"));
+        bool hasPackages = Directory.Exists(Path.Combine(projectRoot, "Packages"));
+        if (!hasProjectSettings && !hasPackages)
+        {
+            errorMessage = "指定されたフォルダに ProjectSettings / Packages フォルダが見つかりません。有効な Unity プロジェクトのルートフォルダを指定してください。";
+            return false;
+        }
+
+        string currentProjectRoot = GetCurrentProjectRoot();
         if (PathsEqual(projectRoot, currentProjectRoot))
         {
             errorMessage = "現在のプロジェクト（Migrate先）と同じフォルダが指定されています。元プロジェクトを指定してください。";
             return false;
         }
 
+        if (IsSubPathOf(projectRoot, Application.dataPath))
+        {
+            errorMessage = "現在のプロジェクトの Assets フォルダ配下は元プロジェクトとして指定できません。";
+            return false;
+        }
+
         return true;
     }
 
-    private static SourceProjectIndex GetOrBuildSourceIndex(string projectRoot, string assetsRoot)
+    private static SourceProjectIndex GetOrBuildSourceIndex(
+        string projectRoot,
+        string assetsRoot,
+        ProgressTracker progress)
     {
         if (_cachedIndex != null && PathsEqual(_cachedIndex.ProjectRoot, projectRoot))
         {
             return _cachedIndex;
         }
 
-        EditorUtility.DisplayProgressBar(
-            "Missing Asset Importer",
-            "元プロジェクトの .meta インデックスを構築しています...",
-            0.1f);
+        progress?.Report("元プロジェクトの .meta ファイルを探索しています...", 0.02f, force: true);
 
         var index = new SourceProjectIndex
         {
@@ -1266,49 +1474,173 @@ public class MissingAssetImporter : EditorWindow
             AssetsRoot = assetsRoot
         };
 
-        // 1. Assets 配下の全 .meta を並列読み取り
+        // 1. Assets 配下の全 .meta を安全に列挙（アクセス不可・循環ジャンクション・長パス例外を回避しつつキャンセル対応）
+        int skippedDirs = 0;
+        List<string> assetMetaFiles = EnumerateMetaFilesSafe(
+            assetsRoot,
+            skipUnityIgnoredDirs: true,
+            progress: progress,
+            progressPrefix: "元プロジェクトの .meta を探索中",
+            progressStart: 0.02f,
+            progressEnd: 0.12f,
+            skippedDirCount: ref skippedDirs);
+        index.SkippedDirectoryCount += skippedDirs;
+
+        // 並列バッチ処理で .meta の GUID を読み取り（バッチ間でキャンセル・進捗更新）
         var assetMetaBag = new ConcurrentBag<SourceAssetEntry>();
-        string[] assetMetaFiles = Directory.GetFiles(assetsRoot, "*.meta", SearchOption.AllDirectories);
+        const int batchSize = 512;
+        int totalMetas = assetMetaFiles.Count;
 
-        Parallel.ForEach(assetMetaFiles, metaPath =>
+        for (int start = 0; start < totalMetas; start += batchSize)
         {
-            string targetFullPath = metaPath.Substring(0, metaPath.Length - 5);
-            bool isFile = File.Exists(targetFullPath);
-            bool isDir = !isFile && Directory.Exists(targetFullPath);
-            if (!isFile && !isDir) return; // 孤立した .meta は無視
+            int count = Math.Min(batchSize, totalMetas - start);
+            float frac = totalMetas > 0 ? (float)(start + count) / totalMetas : 1f;
+            progress?.Report($"元プロジェクトの .meta を解析中 ({start + count}/{totalMetas})...", 0.12f + 0.16f * frac);
 
-            if (!TryReadOwnGuidFromMeta(metaPath, out string guid)) return;
-
-            string relInsideAssets = GetRelativePathNormalized(assetsRoot, targetFullPath);
-            string relPath = "Assets/" + relInsideAssets;
-
-            assetMetaBag.Add(new SourceAssetEntry
+            Parallel.For(start, start + count, i =>
             {
-                Guid = guid,
-                RelPath = relPath,
-                FullPath = targetFullPath,
-                MetaFullPath = metaPath,
-                IsDirectory = isDir
-            });
-        });
+                string metaPath = assetMetaFiles[i];
+                string targetFullPath = metaPath.Substring(0, metaPath.Length - 5);
+                bool isFile = File.Exists(targetFullPath);
+                bool isDir = !isFile && Directory.Exists(targetFullPath);
+                if (!isFile && !isDir) return; // 孤立した .meta は無視
 
-        foreach (var entry in assetMetaBag)
+                if (!TryReadOwnGuidFromMeta(metaPath, out string guid)) return;
+
+                string relInsideAssets = GetRelativePathNormalized(assetsRoot, targetFullPath);
+                string relPath = "Assets/" + relInsideAssets;
+
+                assetMetaBag.Add(new SourceAssetEntry
+                {
+                    Guid = guid,
+                    RelPath = relPath,
+                    FullPath = targetFullPath,
+                    MetaFullPath = metaPath,
+                    IsDirectory = isDir
+                });
+            });
+        }
+
+        // 重複 GUID がある場合も実行ごとに結果がぶれないよう決定的に登録（ファイルをディレクトリより優先）
+        foreach (var entry in assetMetaBag
+            .OrderBy(e => e.IsDirectory ? 1 : 0)
+            .ThenBy(e => e.RelPath, StringComparer.OrdinalIgnoreCase))
         {
-            index.AssetsByGuid[entry.Guid] = entry;
-            index.GuidByAssetFullPath[NormalizeFullPathKey(entry.FullPath)] = entry.Guid;
+            if (!index.AssetsByGuid.ContainsKey(entry.Guid))
+            {
+                index.AssetsByGuid[entry.Guid] = entry;
+            }
+            string normFull = NormalizeFullPathKey(entry.FullPath);
+            if (!index.GuidByAssetFullPath.ContainsKey(normFull))
+            {
+                index.GuidByAssetFullPath[normFull] = entry.Guid;
+            }
         }
 
         // 2. Packages および Library/PackageCache 配下の .meta を読み取り（パッケージ不足通知用）
-        IndexPackagesDirectory(Path.Combine(projectRoot, "Packages"), index.PackagesByGuid);
-        IndexPackagesDirectory(Path.Combine(projectRoot, "Library", "PackageCache"), index.PackagesByGuid);
+        progress?.Report("元プロジェクトの Packages をインデックス中...", 0.29f, force: true);
+        IndexPackagesDirectory(Path.Combine(projectRoot, "Packages"), index, progress, 0.29f, 0.32f);
+        IndexPackagesDirectory(Path.Combine(projectRoot, "Library", "PackageCache"), index, progress, 0.32f, 0.34f);
+
+        if (index.SkippedDirectoryCount > 0)
+        {
+            Debug.LogWarning($"[MissingAssetImporter] 元プロジェクト内でアクセスできないフォルダを {index.SkippedDirectoryCount} 件スキップしました。");
+        }
 
         _cachedIndex = index;
         return index;
     }
 
+    private static List<string> EnumerateMetaFilesSafe(
+        string rootDir,
+        bool skipUnityIgnoredDirs,
+        ProgressTracker progress,
+        string progressPrefix,
+        float progressStart,
+        float progressEnd,
+        ref int skippedDirCount)
+    {
+        var results = new List<string>(1024);
+        if (string.IsNullOrEmpty(rootDir) || !Directory.Exists(rootDir))
+            return results;
+
+        const int maxDepth = 64;
+        var stack = new Stack<(string dir, int depth)>();
+        var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        stack.Push((rootDir, 0));
+
+        int dirsVisited = 0;
+
+        while (stack.Count > 0)
+        {
+            var (currentDir, depth) = stack.Pop();
+            if (depth > maxDepth)
+            {
+                skippedDirCount++;
+                continue;
+            }
+
+            string dirKey;
+            try
+            {
+                dirKey = NormalizeFullPathKey(currentDir);
+            }
+            catch
+            {
+                skippedDirCount++;
+                continue;
+            }
+
+            if (!visitedDirs.Add(dirKey))
+                continue;
+
+            dirsVisited++;
+            if (progress != null && (dirsVisited & 31) == 0)
+            {
+                float approx = progressStart + (progressEnd - progressStart) * (1f - 1f / (1f + dirsVisited / 200f));
+                progress.Report($"{progressPrefix} ({results.Count} 件検出)...", approx);
+            }
+
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(currentDir, "*.meta", SearchOption.TopDirectoryOnly))
+                {
+                    results.Add(file);
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException || ex is PathTooLongException)
+            {
+                skippedDirCount++;
+            }
+
+            try
+            {
+                foreach (string subDir in Directory.EnumerateDirectories(currentDir, "*", SearchOption.TopDirectoryOnly))
+                {
+                    string name = Path.GetFileName(subDir);
+                    if (string.IsNullOrEmpty(name)) continue;
+
+                    if (skipUnityIgnoredDirs && (name.StartsWith(".", StringComparison.Ordinal) || name.EndsWith("~", StringComparison.Ordinal)))
+                        continue;
+
+                    stack.Push((subDir, depth + 1));
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException || ex is PathTooLongException)
+            {
+                skippedDirCount++;
+            }
+        }
+
+        return results;
+    }
+
     private static void IndexPackagesDirectory(
         string packagesContainerDir,
-        Dictionary<string, SourcePackageEntry> dict)
+        SourceProjectIndex index,
+        ProgressTracker progress,
+        float progressStart,
+        float progressEnd)
     {
         if (!Directory.Exists(packagesContainerDir)) return;
 
@@ -1322,12 +1654,12 @@ public class MissingAssetImporter : EditorWindow
             return;
         }
 
-        var bag = new ConcurrentBag<SourcePackageEntry>();
-
-        Parallel.ForEach(pkgDirs, pkgDir =>
+        // JsonUtility.FromJson は Unity API のためメインスレッドで package.json を読み取る
+        var pkgInfos = new List<(string pkgDir, string pkgName, string displayName, string version)>(pkgDirs.Length);
+        foreach (string pkgDir in pkgDirs)
         {
             string manifestPath = Path.Combine(pkgDir, "package.json");
-            if (!File.Exists(manifestPath)) return;
+            if (!File.Exists(manifestPath)) continue;
 
             string pkgName = Path.GetFileName(pkgDir);
             string displayName = pkgName;
@@ -1349,38 +1681,55 @@ public class MissingAssetImporter : EditorWindow
                 // package.json パース失敗時はフォルダ名をフォールバック使用
             }
 
-            string[] metas;
-            try
-            {
-                metas = Directory.GetFiles(pkgDir, "*.meta", SearchOption.AllDirectories);
-            }
-            catch
-            {
-                return;
-            }
+            pkgInfos.Add((pkgDir, pkgName, displayName, version));
+        }
 
-            foreach (var metaPath in metas)
+        var bag = new ConcurrentBag<SourcePackageEntry>();
+        int totalPkgs = pkgInfos.Count;
+
+        for (int p = 0; p < totalPkgs; p++)
+        {
+            var info = pkgInfos[p];
+            float frac = totalPkgs > 0 ? (float)(p + 1) / totalPkgs : 1f;
+            progress?.Report($"Packages を解析中 ({p + 1}/{totalPkgs}): {info.pkgName}", progressStart + (progressEnd - progressStart) * frac);
+
+            int skipped = 0;
+            List<string> metas = EnumerateMetaFilesSafe(
+                info.pkgDir,
+                skipUnityIgnoredDirs: true,
+                progress: null,
+                progressPrefix: null,
+                progressStart: 0f,
+                progressEnd: 0f,
+                skippedDirCount: ref skipped);
+            index.SkippedDirectoryCount += skipped;
+
+            Parallel.ForEach(metas, metaPath =>
             {
                 string targetPath = metaPath.Substring(0, metaPath.Length - 5);
-                if (!File.Exists(targetPath) && !Directory.Exists(targetPath)) continue;
-                if (!TryReadOwnGuidFromMeta(metaPath, out string guid)) continue;
+                if (!File.Exists(targetPath) && !Directory.Exists(targetPath)) return;
+                if (!TryReadOwnGuidFromMeta(metaPath, out string guid)) return;
 
-                string relInPkg = GetRelativePathNormalized(pkgDir, targetPath);
+                string relInPkg = GetRelativePathNormalized(info.pkgDir, targetPath);
                 bag.Add(new SourcePackageEntry
                 {
                     Guid = guid,
-                    PackageName = pkgName,
-                    DisplayName = displayName,
-                    Version = version,
-                    AssetRelPath = $"Packages/{pkgName}/{relInPkg}"
+                    PackageName = info.pkgName,
+                    DisplayName = info.displayName,
+                    Version = info.version,
+                    AssetRelPath = $"Packages/{info.pkgName}/{relInPkg}"
                 });
-            }
-        });
+            });
+        }
 
-        foreach (var item in bag)
+        foreach (var item in bag.OrderBy(x => x.AssetRelPath, StringComparer.OrdinalIgnoreCase))
         {
-            if (!dict.ContainsKey(item.Guid))
-                dict[item.Guid] = item;
+            if (!index.PackagesByGuid.ContainsKey(item.Guid))
+                index.PackagesByGuid[item.Guid] = item;
+            if (!string.IsNullOrEmpty(item.AssetRelPath) && !index.PackagesByRelPath.ContainsKey(item.AssetRelPath))
+                index.PackagesByRelPath[item.AssetRelPath] = item;
+            if (!string.IsNullOrEmpty(item.PackageName) && !index.PackagesByName.ContainsKey(item.PackageName))
+                index.PackagesByName[item.PackageName] = item;
         }
     }
 
@@ -1440,6 +1789,7 @@ public class MissingAssetImporter : EditorWindow
         UnityEngine.Object targetObj,
         bool scanExistingDeps,
         SourceProjectIndex sourceIndex,
+        ProgressTracker progress,
         out Dictionary<string, HashSet<string>> missingGuidReferrers,
         out Dictionary<string, string> missingGuidContext,
         out HashSet<string> rootTargetAssetPaths)
@@ -1525,6 +1875,11 @@ public class MissingAssetImporter : EditorWindow
                         rootTargetAssetPaths, visitedAssets, assetQueue);
                 }
 
+                bool needsSceneFallback = prefabStage == null &&
+                    (PrefabUtility.IsPrefabAssetMissing(t.gameObject) ||
+                     IsPlaceholderOrMissingName(t.name) ||
+                     GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(t.gameObject) > 0);
+
                 UnityEngine.Object prefabHandle = PrefabUtility.GetPrefabInstanceHandle(t.gameObject);
                 if (prefabHandle != null)
                 {
@@ -1542,8 +1897,7 @@ public class MissingAssetImporter : EditorWindow
                             missingGuidContext);
                     }
 
-                    if (prefabStage == null &&
-                        (PrefabUtility.IsPrefabAssetMissing(t.gameObject) || IsPlaceholderOrMissingName(t.name)))
+                    if (needsSceneFallback)
                     {
                         ulong handleId = GlobalObjectId.GetGlobalObjectIdSlow(prefabHandle).targetObjectId;
                         if (handleId != 0)
@@ -1562,8 +1916,7 @@ public class MissingAssetImporter : EditorWindow
                     missingGuidReferrers,
                     missingGuidContext);
 
-                if (prefabStage == null &&
-                    (PrefabUtility.IsPrefabAssetMissing(t.gameObject) || IsPlaceholderOrMissingName(t.name)))
+                if (needsSceneFallback)
                 {
                     ulong goId = GlobalObjectId.GetGlobalObjectIdSlow(t.gameObject).targetObjectId;
                     if (goId != 0)
@@ -1571,20 +1924,24 @@ public class MissingAssetImporter : EditorWindow
                 }
             }
 
-            if (prefabStage == null &&
-                sceneFallbackFileIds.Count > 0 &&
-                targetGo.scene.IsValid() &&
-                !string.IsNullOrEmpty(targetGo.scene.path))
+            if (prefabStage == null && sceneFallbackFileIds.Count > 0)
             {
-                ScanSceneYamlBlocksForObjectIds(
-                    targetGo.scene.path,
-                    sceneFallbackFileIds,
-                    scanExistingDeps,
-                    assetQueue,
-                    visitedAssets,
-                    rootTargetAssetPaths,
-                    missingGuidReferrers,
-                    missingGuidContext);
+                if (targetGo.scene.IsValid() && !string.IsNullOrEmpty(targetGo.scene.path))
+                {
+                    ScanSceneYamlBlocksForObjectIds(
+                        targetGo.scene.path,
+                        sceneFallbackFileIds,
+                        scanExistingDeps,
+                        assetQueue,
+                        visitedAssets,
+                        rootTargetAssetPaths,
+                        missingGuidReferrers,
+                        missingGuidContext);
+                }
+                else
+                {
+                    Debug.LogWarning("[MissingAssetImporter] 未保存のシーン上の Missing Prefab / Missing Script は、シーンを保存してから GET を実行するとより正確に検出できます。");
+                }
             }
 
             // Scene 上 / Prefab Stage 上のオーバーライドや Unpack 済みオブジェクトを SerializedObject で走査
@@ -1599,9 +1956,14 @@ public class MissingAssetImporter : EditorWindow
         }
 
         // Assets 内の対象アセット（および既存依存アセット）を BFS 走査
+        int scannedAssets = 0;
         while (assetQueue.Count > 0)
         {
             string currentAssetPath = assetQueue.Dequeue();
+            scannedAssets++;
+            float frac = 0.35f + 0.19f * (1f - 1f / (1f + scannedAssets / 40f));
+            progress?.Report($"Missing 参照を解析中 ({scannedAssets} 件): {Path.GetFileName(currentAssetPath)}", frac);
+
             ScanCurrentProjectAssetFile(
                 currentAssetPath,
                 scanExistingDeps,
@@ -1636,32 +1998,35 @@ public class MissingAssetImporter : EditorWindow
             return;
         }
 
-        SerializedProperty sourceProp = so.FindProperty("m_SourcePrefab");
-        if (sourceProp != null && sourceProp.propertyType == SerializedPropertyType.ObjectReference)
+        using (so)
         {
-            UnityEngine.Object refVal = sourceProp.objectReferenceValue;
-            int instId = sourceProp.objectReferenceInstanceIDValue;
-
-            if (refVal == null && instId != 0)
+            SerializedProperty sourceProp = so.FindProperty("m_SourcePrefab");
+            if (sourceProp != null && sourceProp.propertyType == SerializedPropertyType.ObjectReference)
             {
-                if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instId, out string guid, out long _))
+                UnityEngine.Object refVal = sourceProp.objectReferenceValue;
+                int instId = sourceProp.objectReferenceInstanceIDValue;
+
+                if (refVal == null && instId != 0)
                 {
-                    guid = guid.ToLowerInvariant();
-                    if (!IsBuiltInOrEmptyGuid(guid) && !ExistsInCurrentProject(guid, out _))
+                    if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instId, out string guid, out long _))
                     {
-                        RecordMissingGuid(
-                            guid,
-                            ownerAssetOrName,
-                            $"{goName} (PrefabInstance.m_SourcePrefab)",
-                            missingGuidReferrers,
-                            missingGuidContext);
+                        guid = guid.ToLowerInvariant();
+                        if (!IsBuiltInOrEmptyGuid(guid) && !ExistsInCurrentProject(guid, out _))
+                        {
+                            RecordMissingGuid(
+                                guid,
+                                ownerAssetOrName,
+                                $"{goName} (PrefabInstance.m_SourcePrefab)",
+                                missingGuidReferrers,
+                                missingGuidContext);
+                        }
                     }
                 }
-            }
-            else if (refVal != null)
-            {
-                string srcPath = AssetDatabase.GetAssetPath(refVal);
-                EnqueuePrefabAssetPathIfUnderAssets(srcPath, rootTargetAssetPaths, visitedAssets, assetQueue);
+                else if (refVal != null)
+                {
+                    string srcPath = AssetDatabase.GetAssetPath(refVal);
+                    EnqueuePrefabAssetPathIfUnderAssets(srcPath, rootTargetAssetPaths, visitedAssets, assetQueue);
+                }
             }
         }
 
@@ -1699,62 +2064,65 @@ public class MissingAssetImporter : EditorWindow
             return;
         }
 
-        SerializedProperty prefabInstProp = so.FindProperty("m_PrefabInstance");
-        if (prefabInstProp != null && prefabInstProp.propertyType == SerializedPropertyType.ObjectReference)
+        using (so)
         {
-            UnityEngine.Object handle = prefabInstProp.objectReferenceValue;
-            if (handle != null && inspectedHandles.Add(handle))
+            SerializedProperty prefabInstProp = so.FindProperty("m_PrefabInstance");
+            if (prefabInstProp != null && prefabInstProp.propertyType == SerializedPropertyType.ObjectReference)
             {
-                InspectPrefabInstanceHandle(
-                    handle,
-                    ownerAssetOrName,
-                    go.name,
-                    scanExistingDeps,
-                    assetQueue,
-                    visitedAssets,
-                    rootTargetAssetPaths,
-                    missingGuidReferrers,
-                    missingGuidContext);
-            }
-        }
-
-        string[] propNames = { "m_CorrespondingSourceObject", "m_PrefabInstance", "m_PrefabAsset" };
-        foreach (string propName in propNames)
-        {
-            SerializedProperty prop = so.FindProperty(propName);
-            if (prop == null || prop.propertyType != SerializedPropertyType.ObjectReference)
-                continue;
-
-            UnityEngine.Object refVal = prop.objectReferenceValue;
-            int instId = prop.objectReferenceInstanceIDValue;
-
-            if (refVal == null && instId != 0)
-            {
-                if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instId, out string guid, out long _))
+                UnityEngine.Object handle = prefabInstProp.objectReferenceValue;
+                if (handle != null && inspectedHandles.Add(handle))
                 {
-                    guid = guid.ToLowerInvariant();
-                    if (!IsBuiltInOrEmptyGuid(guid) && !ExistsInCurrentProject(guid, out _))
-                    {
-                        RecordMissingGuid(
-                            guid,
-                            ownerAssetOrName,
-                            $"{go.name}.{propName}",
-                            missingGuidReferrers,
-                            missingGuidContext);
-                    }
+                    InspectPrefabInstanceHandle(
+                        handle,
+                        ownerAssetOrName,
+                        go.name,
+                        scanExistingDeps,
+                        assetQueue,
+                        visitedAssets,
+                        rootTargetAssetPaths,
+                        missingGuidReferrers,
+                        missingGuidContext);
                 }
             }
-            else if (refVal != null)
+
+            string[] propNames = { "m_CorrespondingSourceObject", "m_PrefabInstance", "m_PrefabAsset" };
+            foreach (string propName in propNames)
             {
-                string depPath = AssetDatabase.GetAssetPath(refVal);
-                if (!string.IsNullOrEmpty(depPath) &&
-                    depPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
-                    (scanExistingDeps || IsBrokenPrefabAssetObject(refVal)))
+                SerializedProperty prop = so.FindProperty(propName);
+                if (prop == null || prop.propertyType != SerializedPropertyType.ObjectReference)
+                    continue;
+
+                UnityEngine.Object refVal = prop.objectReferenceValue;
+                int instId = prop.objectReferenceInstanceIDValue;
+
+                if (refVal == null && instId != 0)
                 {
-                    if (depPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
-                        rootTargetAssetPaths.Add(depPath);
-                    if (visitedAssets.Add(depPath))
-                        assetQueue.Enqueue(depPath);
+                    if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instId, out string guid, out long _))
+                    {
+                        guid = guid.ToLowerInvariant();
+                        if (!IsBuiltInOrEmptyGuid(guid) && !ExistsInCurrentProject(guid, out _))
+                        {
+                            RecordMissingGuid(
+                                guid,
+                                ownerAssetOrName,
+                                $"{go.name}.{propName}",
+                                missingGuidReferrers,
+                                missingGuidContext);
+                        }
+                    }
+                }
+                else if (refVal != null)
+                {
+                    string depPath = AssetDatabase.GetAssetPath(refVal);
+                    if (!string.IsNullOrEmpty(depPath) &&
+                        depPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
+                        (scanExistingDeps || IsBrokenPrefabAssetObject(refVal)))
+                    {
+                        if (depPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                            rootTargetAssetPaths.Add(depPath);
+                        if (visitedAssets.Add(depPath))
+                            assetQueue.Enqueue(depPath);
+                    }
                 }
             }
         }
@@ -1788,52 +2156,42 @@ public class MissingAssetImporter : EditorWindow
         if (string.IsNullOrEmpty(sceneAssetPath) || targetFileIds == null || targetFileIds.Count == 0)
             return;
 
-        string fullPath;
-        try
-        {
-            fullPath = Path.GetFullPath(sceneAssetPath);
-        }
-        catch
-        {
-            return;
-        }
-
-        if (!File.Exists(fullPath) || !IsYamlOrJsonGuidAsset(fullPath, ".unity"))
+        string fullPath = GetCurrentProjectFullPath(sceneAssetPath);
+        if (string.IsNullOrEmpty(fullPath) || !File.Exists(fullPath) || !IsYamlOrJsonGuidAsset(fullPath, ".unity"))
             return;
 
         string selfGuid = AssetDatabase.AssetPathToGUID(sceneAssetPath);
-        string contextLabel = $"{Path.GetFileName(sceneAssetPath)} (Missing/Placeholder Prefab)";
-        var extraPrefabInstanceIds = new HashSet<ulong>();
+        string contextLabel = $"{Path.GetFileName(sceneAssetPath)} (Scene Missing Ref)";
+        var visitedBlockIds = new HashSet<ulong>(targetFileIds);
+        var currentPassIds = new HashSet<ulong>(targetFileIds);
 
         try
         {
-            ScanSceneYamlPass(
-                fullPath,
-                selfGuid,
-                contextLabel,
-                targetFileIds,
-                extraPrefabInstanceIds,
-                scanExistingDeps,
-                assetQueue,
-                visitedAssets,
-                rootTargetAssetPaths,
-                missingGuidReferrers,
-                missingGuidContext);
-
-            if (extraPrefabInstanceIds.Count > 0)
+            // 最大 3 パス（GameObject -> Component/PrefabInstance -> AddedComponent）まで関連 YAML ブロックを展開
+            for (int pass = 0; pass < 3 && currentPassIds.Count > 0; pass++)
             {
+                var nextPassIds = pass < 2 ? new HashSet<ulong>() : null;
                 ScanSceneYamlPass(
                     fullPath,
                     selfGuid,
                     contextLabel,
-                    extraPrefabInstanceIds,
-                    null,
+                    currentPassIds,
+                    visitedBlockIds,
+                    nextPassIds,
                     scanExistingDeps,
                     assetQueue,
                     visitedAssets,
                     rootTargetAssetPaths,
                     missingGuidReferrers,
                     missingGuidContext);
+
+                if (nextPassIds == null || nextPassIds.Count == 0)
+                    break;
+
+                foreach (ulong id in nextPassIds)
+                    visitedBlockIds.Add(id);
+
+                currentPassIds = nextPassIds;
             }
         }
         catch
@@ -1847,7 +2205,8 @@ public class MissingAssetImporter : EditorWindow
         string selfGuid,
         string contextLabel,
         HashSet<ulong> matchBlockIds,
-        HashSet<ulong> collectPrefabInstanceIds,
+        HashSet<ulong> visitedBlockIds,
+        HashSet<ulong> collectSecondaryBlockIds,
         bool scanExistingDeps,
         Queue<string> assetQueue,
         HashSet<string> visitedAssets,
@@ -1879,12 +2238,31 @@ public class MissingAssetImporter : EditorWindow
                 if (!inTargetBlock)
                     continue;
 
-                if (collectPrefabInstanceIds != null && line.IndexOf("m_PrefabInstance:", StringComparison.Ordinal) >= 0)
+                if (collectSecondaryBlockIds != null)
                 {
-                    Match pm = YamlPrefabInstanceRefRegex.Match(line);
-                    if (pm.Success && TryParseYamlFileId(pm.Groups[1].Value, out ulong pid) && pid != 0 && !matchBlockIds.Contains(pid))
+                    if (line.IndexOf("m_PrefabInstance:", StringComparison.Ordinal) >= 0)
                     {
-                        collectPrefabInstanceIds.Add(pid);
+                        Match pm = YamlPrefabInstanceRefRegex.Match(line);
+                        if (pm.Success && TryParseYamlFileId(pm.Groups[1].Value, out ulong pid) && pid != 0 && !visitedBlockIds.Contains(pid))
+                        {
+                            collectSecondaryBlockIds.Add(pid);
+                        }
+                    }
+                    else if (line.IndexOf("component:", StringComparison.Ordinal) >= 0)
+                    {
+                        Match cm = YamlComponentRefRegex.Match(line);
+                        if (cm.Success && TryParseYamlFileId(cm.Groups[1].Value, out ulong cid) && cid != 0 && !visitedBlockIds.Contains(cid))
+                        {
+                            collectSecondaryBlockIds.Add(cid);
+                        }
+                    }
+                    else if (line.IndexOf("addedObject:", StringComparison.Ordinal) >= 0)
+                    {
+                        Match am = YamlAddedObjectRefRegex.Match(line);
+                        if (am.Success && TryParseYamlFileId(am.Groups[1].Value, out ulong aid) && aid != 0 && !visitedBlockIds.Contains(aid))
+                        {
+                            collectSecondaryBlockIds.Add(aid);
+                        }
                     }
                 }
 
@@ -1988,69 +2366,77 @@ public class MissingAssetImporter : EditorWindow
             return;
         }
 
-        SerializedProperty prop = so.GetIterator();
-        bool enterChildren = true;
-
-        while (prop.Next(enterChildren))
+        using (so)
         {
-            enterChildren = true;
+            SerializedProperty prop = so.GetIterator();
+            bool enterChildren = true;
 
-            if (prop.propertyType == SerializedPropertyType.String)
+            while (prop.Next(enterChildren))
             {
-                enterChildren = false;
-                continue;
-            }
+                enterChildren = true;
 
-            if (prop.isArray &&
-                prop.propertyType != SerializedPropertyType.Generic &&
-                prop.propertyType != SerializedPropertyType.ObjectReference &&
-                prop.propertyType != SerializedPropertyType.ManagedReference)
-            {
-                enterChildren = false;
-                continue;
-            }
-
-            if (prop.isArray)
-            {
-                string elemType = prop.arrayElementType;
-                if (elemType == "byte" || elemType == "UInt8" || elemType == "int" ||
-                    elemType == "float" || elemType == "double" || elemType == "char")
+                if (prop.propertyType == SerializedPropertyType.String)
                 {
                     enterChildren = false;
                     continue;
                 }
-            }
 
-            if (prop.propertyType == SerializedPropertyType.ObjectReference)
-            {
-                enterChildren = false;
-                UnityEngine.Object refVal = prop.objectReferenceValue;
-                int instId = prop.objectReferenceInstanceIDValue;
-
-                if (refVal == null && instId != 0)
+                if (prop.isArray &&
+                    prop.propertyType != SerializedPropertyType.Generic &&
+                    prop.propertyType != SerializedPropertyType.ObjectReference &&
+                    prop.propertyType != SerializedPropertyType.ManagedReference)
                 {
-                    if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instId, out string guid, out long _))
+                    enterChildren = false;
+                    continue;
+                }
+
+                if (prop.isArray)
+                {
+                    string elemType = prop.arrayElementType;
+                    if (elemType == "byte" || elemType == "UInt8" || elemType == "int" ||
+                        elemType == "float" || elemType == "double" || elemType == "char" ||
+                        elemType == "bool" || elemType == "uint" || elemType == "long" ||
+                        elemType == "UInt16" || elemType == "UInt32" || elemType == "SInt16" || elemType == "SInt32" ||
+                        elemType == "string" || elemType == "Vector2f" || elemType == "Vector3f" ||
+                        elemType == "Vector4f" || elemType == "ColorRGBA" || elemType == "Quaternionf" ||
+                        elemType == "Matrix4x4f")
                     {
-                        guid = guid.ToLowerInvariant();
-                        if (!IsBuiltInOrEmptyGuid(guid) && !ExistsInCurrentProject(guid, out _))
-                        {
-                            RecordMissingGuid(
-                                guid,
-                                referrerAssetPath,
-                                $"{contextPrefix}.{prop.propertyPath}",
-                                missingGuidReferrers,
-                                missingGuidContext);
-                        }
+                        enterChildren = false;
+                        continue;
                     }
                 }
-                else if (refVal != null && scanExistingDeps)
+
+                if (prop.propertyType == SerializedPropertyType.ObjectReference)
                 {
-                    string depPath = AssetDatabase.GetAssetPath(refVal);
-                    if (!string.IsNullOrEmpty(depPath) &&
-                        depPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
-                        visitedAssets.Add(depPath))
+                    enterChildren = false;
+                    UnityEngine.Object refVal = prop.objectReferenceValue;
+                    int instId = prop.objectReferenceInstanceIDValue;
+
+                    if (refVal == null && instId != 0)
                     {
-                        assetQueue.Enqueue(depPath);
+                        if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instId, out string guid, out long _))
+                        {
+                            guid = guid.ToLowerInvariant();
+                            if (!IsBuiltInOrEmptyGuid(guid) && !ExistsInCurrentProject(guid, out _))
+                            {
+                                RecordMissingGuid(
+                                    guid,
+                                    referrerAssetPath,
+                                    $"{contextPrefix}.{prop.propertyPath}",
+                                    missingGuidReferrers,
+                                    missingGuidContext);
+                            }
+                        }
+                    }
+                    else if (refVal != null && (scanExistingDeps || IsBrokenPrefabAssetObject(refVal)))
+                    {
+                        string depPath = AssetDatabase.GetAssetPath(refVal);
+                        if (!string.IsNullOrEmpty(depPath) &&
+                            depPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
+                            visitedAssets.Add(depPath))
+                        {
+                            assetQueue.Enqueue(depPath);
+                        }
                     }
                 }
             }
@@ -2068,17 +2454,8 @@ public class MissingAssetImporter : EditorWindow
     {
         if (string.IsNullOrEmpty(assetPath)) return;
 
-        string fullPath;
-        try
-        {
-            fullPath = Path.GetFullPath(assetPath);
-        }
-        catch
-        {
-            return;
-        }
-
-        if (!File.Exists(fullPath)) return;
+        string fullPath = GetCurrentProjectFullPath(assetPath);
+        if (string.IsNullOrEmpty(fullPath) || !File.Exists(fullPath)) return;
 
         string selfGuid = AssetDatabase.AssetPathToGUID(assetPath);
         string ext = Path.GetExtension(fullPath);
@@ -2136,11 +2513,38 @@ public class MissingAssetImporter : EditorWindow
         }
         else
         {
-            // 5. バイナリシリアライズされた Unity アセット（旧形式 .mat / .asset / .anim 等）へのフォールバック
+            // 5. バイナリシリアライズされた Unity アセット（旧形式 .mat / .asset / .anim / .prefab 等）へのフォールバック
             UnityEngine.Object[] allSubAssets = AssetDatabase.LoadAllAssetsAtPath(assetPath);
+            var inspectedHandles = new HashSet<UnityEngine.Object>();
+            var dummyRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var sub in allSubAssets)
             {
-                if (sub == null || sub is Transform || sub is GameObject) continue;
+                if (sub == null || sub is Transform) continue;
+
+                if (sub is GameObject subGo)
+                {
+                    Match mPrefab = MissingPrefabNameGuidRegex.Match(subGo.name);
+                    if (mPrefab.Success)
+                    {
+                        string mpGuid = mPrefab.Groups[1].Value.ToLowerInvariant();
+                        if (!ExistsInCurrentProject(mpGuid, out _))
+                        {
+                            RecordMissingGuid(mpGuid, assetPath, subGo.name, missingGuidReferrers, missingGuidContext);
+                        }
+                    }
+
+                    InspectGameObjectPrefabMetadata(
+                        subGo,
+                        assetPath,
+                        scanExistingDeps,
+                        inspectedHandles,
+                        assetQueue,
+                        visitedAssets,
+                        dummyRoots,
+                        missingGuidReferrers,
+                        missingGuidContext);
+                    continue;
+                }
 
                 InspectUnityObjectViaSerializedObject(
                     sub,
@@ -2208,38 +2612,68 @@ public class MissingAssetImporter : EditorWindow
         Dictionary<string, HashSet<string>> missingGuidReferrers,
         Dictionary<string, string> missingGuidContext)
     {
-        string text;
         try
         {
-            text = ReadAllTextShared(filePath);
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var sr = new StreamReader(fs, Encoding.UTF8, true))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (line.IndexOf("guid", StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+
+                    foreach (Match match in GuidRegex.Matches(line))
+                    {
+                        string guid = match.Groups[1].Value.ToLowerInvariant();
+                        if (IsBuiltInOrEmptyGuid(guid)) continue;
+                        if (!string.IsNullOrEmpty(selfGuidToSkip) && string.Equals(guid, selfGuidToSkip, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (ExistsInCurrentProject(guid, out string existingPath))
+                        {
+                            if (!string.IsNullOrEmpty(existingPath) &&
+                                existingPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
+                                (scanExistingDeps || IsBrokenPrefabAssetAtPath(existingPath)) &&
+                                visitedAssets.Add(existingPath))
+                            {
+                                assetQueue.Enqueue(existingPath);
+                            }
+                        }
+                        else
+                        {
+                            RecordMissingGuid(guid, referrerAssetPath, contextLabel, missingGuidReferrers, missingGuidContext);
+                        }
+                    }
+                }
+            }
         }
         catch
         {
-            return;
+            // 読み取り失敗時はスキップ
         }
+    }
 
-        foreach (Match match in GuidRegex.Matches(text))
+    private static bool TryFindSourcePackageForInclude(string packageIncludePath, SourceProjectIndex sourceIndex, out SourcePackageEntry pkgEntry)
+    {
+        pkgEntry = null;
+        if (string.IsNullOrEmpty(packageIncludePath) || sourceIndex == null)
+            return false;
+
+        string normInc = packageIncludePath.Replace('\\', '/');
+        if (sourceIndex.PackagesByRelPath.TryGetValue(normInc, out pkgEntry))
+            return true;
+
+        // Packages/<pkgName>/... からパッケージ名でフォールバック一致
+        string[] parts = normInc.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2 &&
+            string.Equals(parts[0], "Packages", StringComparison.OrdinalIgnoreCase) &&
+            sourceIndex.PackagesByName.TryGetValue(parts[1], out pkgEntry))
         {
-            string guid = match.Groups[1].Value.ToLowerInvariant();
-            if (IsBuiltInOrEmptyGuid(guid)) continue;
-            if (!string.IsNullOrEmpty(selfGuidToSkip) && string.Equals(guid, selfGuidToSkip, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            if (ExistsInCurrentProject(guid, out string existingPath))
-            {
-                if (!string.IsNullOrEmpty(existingPath) &&
-                    existingPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) &&
-                    (scanExistingDeps || IsBrokenPrefabAssetAtPath(existingPath)) &&
-                    visitedAssets.Add(existingPath))
-                {
-                    assetQueue.Enqueue(existingPath);
-                }
-            }
-            else
-            {
-                RecordMissingGuid(guid, referrerAssetPath, contextLabel, missingGuidReferrers, missingGuidContext);
-            }
+            return true;
         }
+
+        return false;
     }
 
     private static void ScanShaderIncludesInCurrentProject(
@@ -2262,19 +2696,37 @@ public class MissingAssetImporter : EditorWindow
             return;
         }
 
-        string currentProjectRoot = Directory.GetParent(Application.dataPath)?.FullName ?? "";
+        string currentProjectRoot = GetCurrentProjectRoot();
+        string dataFullPrefix = Path.GetFullPath(Application.dataPath).TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
         string shaderDir = Path.GetDirectoryName(shaderFullPath) ?? "";
 
         foreach (Match m in ShaderIncludeRegex.Matches(code))
         {
             string inc = m.Groups[1].Value.Trim();
-            if (string.IsNullOrEmpty(inc) || inc.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(inc))
                 continue;
+
+            if (inc.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+            {
+                string normInc = inc.Replace('\\', '/');
+                if (UnityEditor.PackageManager.PackageInfo.FindForAssetPath(normInc) == null &&
+                    TryFindSourcePackageForInclude(normInc, sourceIndex, out SourcePackageEntry pkgEntry) &&
+                    !string.IsNullOrEmpty(pkgEntry.Guid))
+                {
+                    RecordMissingGuid(
+                        pkgEntry.Guid,
+                        shaderAssetPath,
+                        $"{Path.GetFileName(shaderAssetPath)} (#include \"{normInc}\")",
+                        missingGuidReferrers,
+                        missingGuidContext);
+                }
+                continue;
+            }
 
             // 現在プロジェクト内に既に存在するか確認
             string candidateFull = inc.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
-                ? Path.Combine(currentProjectRoot, inc)
-                : Path.Combine(shaderDir, inc);
+                ? Path.Combine(currentProjectRoot, inc.Replace('/', Path.DirectorySeparatorChar))
+                : Path.Combine(shaderDir, inc.Replace('/', Path.DirectorySeparatorChar));
 
             try
             {
@@ -2287,33 +2739,30 @@ public class MissingAssetImporter : EditorWindow
 
             if (File.Exists(candidateFull))
             {
-                if (scanExistingDeps)
+                if (scanExistingDeps &&
+                    candidateFull.StartsWith(dataFullPrefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    string dataFull = Path.GetFullPath(Application.dataPath);
-                    if (candidateFull.StartsWith(dataFull, StringComparison.OrdinalIgnoreCase))
-                    {
-                        string relAsset = "Assets/" + GetRelativePathNormalized(dataFull, candidateFull);
-                        if (visitedAssets.Add(relAsset))
-                            assetQueue.Enqueue(relAsset);
-                    }
+                    string relAsset = "Assets/" + GetRelativePathNormalized(dataFullPrefix, candidateFull);
+                    if (visitedAssets.Add(relAsset))
+                        assetQueue.Enqueue(relAsset);
                 }
             }
             else
             {
                 // 元プロジェクト内の対応パスに #include 先が存在するか確認
                 string srcShaderEquivalent = shaderAssetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
-                    ? Path.Combine(sourceIndex.ProjectRoot, shaderAssetPath)
+                    ? Path.Combine(sourceIndex.ProjectRoot, shaderAssetPath.Replace('/', Path.DirectorySeparatorChar))
                     : null;
 
                 string srcCandidate = null;
                 if (inc.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
                 {
-                    srcCandidate = Path.Combine(sourceIndex.ProjectRoot, inc);
+                    srcCandidate = Path.Combine(sourceIndex.ProjectRoot, inc.Replace('/', Path.DirectorySeparatorChar));
                 }
                 else if (!string.IsNullOrEmpty(srcShaderEquivalent))
                 {
                     string srcDir = Path.GetDirectoryName(srcShaderEquivalent) ?? "";
-                    srcCandidate = Path.Combine(srcDir, inc);
+                    srcCandidate = Path.Combine(srcDir, inc.Replace('/', Path.DirectorySeparatorChar));
                 }
 
                 if (!string.IsNullOrEmpty(srcCandidate))
@@ -2375,6 +2824,7 @@ public class MissingAssetImporter : EditorWindow
         Dictionary<string, string> directMissingContext,
         SourceProjectIndex sourceIndex,
         bool includeTransitive,
+        ProgressTracker progress,
         out List<(SourceAssetEntry entry, bool isDirect)> resolvedAssets,
         Dictionary<string, PackageWarningRecord> packageHits,
         Dictionary<string, UnresolvedRecord> unresolvedHits)
@@ -2392,9 +2842,14 @@ public class MissingAssetImporter : EditorWindow
             }
         }
 
+        int processed = 0;
         while (queue.Count > 0)
         {
             var (guid, isDirect, referrerContext) = queue.Dequeue();
+            processed++;
+
+            float frac = 0.55f + 0.14f * (1f - 1f / (1f + processed / 50f));
+            progress?.Report($"元プロジェクトから不足アセットを解決中 ({resolvedAssets.Count} 件検出)...", frac);
 
             if (IsBuiltInOrEmptyGuid(guid) || ExistsInCurrentProject(guid, out _))
                 continue;
@@ -2430,15 +2885,21 @@ public class MissingAssetImporter : EditorWindow
                     warn.SampleAssets.Add(pkgEntry.AssetRelPath);
                 }
             }
-            else if (isDirect)
+            else
             {
-                if (!unresolvedHits.ContainsKey(guid))
+                if (!unresolvedHits.TryGetValue(guid, out var existing))
                 {
                     unresolvedHits[guid] = new UnresolvedRecord
                     {
                         Guid = guid,
-                        ReferrerInfo = referrerContext
+                        ReferrerInfo = referrerContext,
+                        IsDirect = isDirect
                     };
+                }
+                else if (isDirect && !existing.IsDirect)
+                {
+                    existing.IsDirect = true;
+                    existing.ReferrerInfo = referrerContext;
                 }
             }
         }
@@ -2469,12 +2930,25 @@ public class MissingAssetImporter : EditorWindow
                 foreach (Match m in ShaderIncludeRegex.Matches(code))
                 {
                     string inc = m.Groups[1].Value.Trim();
-                    if (string.IsNullOrEmpty(inc) || inc.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+                    if (string.IsNullOrEmpty(inc))
                         continue;
 
+                    if (inc.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string normInc = inc.Replace('\\', '/');
+                        if (UnityEditor.PackageManager.PackageInfo.FindForAssetPath(normInc) == null &&
+                            TryFindSourcePackageForInclude(normInc, sourceIndex, out SourcePackageEntry pkgEntry) &&
+                            !string.IsNullOrEmpty(pkgEntry.Guid) &&
+                            visitedGuids.Add(pkgEntry.Guid))
+                        {
+                            queue.Enqueue((pkgEntry.Guid, false, $"{srcName} (#include \"{normInc}\")"));
+                        }
+                        continue;
+                    }
+
                     string candidate = inc.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
-                        ? Path.Combine(sourceIndex.ProjectRoot, inc)
-                        : Path.Combine(shaderDir, inc);
+                        ? Path.Combine(sourceIndex.ProjectRoot, inc.Replace('/', Path.DirectorySeparatorChar))
+                        : Path.Combine(shaderDir, inc.Replace('/', Path.DirectorySeparatorChar));
 
                     string normKey = NormalizeFullPathKey(candidate);
                     if (sourceIndex.GuidByAssetFullPath.TryGetValue(normKey, out string incGuid) &&
@@ -2508,27 +2982,35 @@ public class MissingAssetImporter : EditorWindow
         HashSet<string> visitedGuids,
         Queue<(string guid, bool isDirect, string referrerContext)> queue)
     {
-        string text;
         try
         {
-            text = ReadAllTextShared(filePath);
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var sr = new StreamReader(fs, Encoding.UTF8, true))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (line.IndexOf("guid", StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+
+                    foreach (Match m in GuidRegex.Matches(line))
+                    {
+                        string depGuid = m.Groups[1].Value.ToLowerInvariant();
+                        if (IsBuiltInOrEmptyGuid(depGuid)) continue;
+                        if (string.Equals(depGuid, selfGuid, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (ExistsInCurrentProject(depGuid, out _)) continue;
+
+                        if (visitedGuids.Add(depGuid))
+                        {
+                            queue.Enqueue((depGuid, false, referrerName));
+                        }
+                    }
+                }
+            }
         }
         catch
         {
-            return;
-        }
-
-        foreach (Match m in GuidRegex.Matches(text))
-        {
-            string depGuid = m.Groups[1].Value.ToLowerInvariant();
-            if (IsBuiltInOrEmptyGuid(depGuid)) continue;
-            if (string.Equals(depGuid, selfGuid, StringComparison.OrdinalIgnoreCase)) continue;
-            if (ExistsInCurrentProject(depGuid, out _)) continue;
-
-            if (visitedGuids.Add(depGuid))
-            {
-                queue.Enqueue((depGuid, false, referrerName));
-            }
+            // 読み取り失敗時はスキップ
         }
     }
 
@@ -2539,18 +3021,26 @@ public class MissingAssetImporter : EditorWindow
     private string BuildUnityPackageFromSource(
         List<(SourceAssetEntry entry, bool isDirect)> itemsToImport,
         SourceProjectIndex sourceIndex,
+        ProgressTracker progress,
         Dictionary<string, ImportedRecord> allImportedByGuid,
         HashSet<string> allAffectedCurrentPaths)
     {
-        string currentProjectRoot = Directory.GetParent(Application.dataPath)?.FullName ?? "";
+        string currentProjectRoot = GetCurrentProjectRoot();
         var reservedDestPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var packagedGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var packageEntries = new List<UnityPackageItemEntry>(itemsToImport.Count * 2);
 
-        for (int i = 0; i < itemsToImport.Count; i++)
+        // フォルダ参照がある場合はファイルより先に処理して確実に記録する
+        var orderedItems = itemsToImport
+            .Where(x => x.entry != null && !string.IsNullOrEmpty(x.entry.Guid))
+            .OrderByDescending(x => x.entry.IsDirectory)
+            .ThenBy(x => x.entry.RelPath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        for (int i = 0; i < orderedItems.Count; i++)
         {
-            var (srcEntry, isDirect) = itemsToImport[i];
-            if (srcEntry == null || string.IsNullOrEmpty(srcEntry.Guid))
+            var (srcEntry, isDirect) = orderedItems[i];
+            if (ExistsInCurrentProject(srcEntry.Guid, out _))
                 continue;
 
             if (!srcEntry.IsDirectory && !File.Exists(srcEntry.FullPath))
@@ -2565,15 +3055,14 @@ public class MissingAssetImporter : EditorWindow
             string finalAssetPath = ResolveConflictSafePath(
                 desiredAssetPath,
                 srcEntry.Guid,
+                srcEntry.IsDirectory,
                 currentProjectRoot,
                 reservedDestPaths,
                 out bool renamed);
 
             reservedDestPaths.Add(finalAssetPath);
 
-            string parentAssetDir = srcEntry.IsDirectory
-                ? (Path.GetDirectoryName(finalAssetPath)?.Replace('\\', '/') ?? "Assets")
-                : (Path.GetDirectoryName(finalAssetPath)?.Replace('\\', '/') ?? "Assets");
+            string parentAssetDir = Path.GetDirectoryName(finalAssetPath)?.Replace('\\', '/') ?? "Assets";
 
             if (_destMode == DestinationMode.KeepOriginalStructure)
             {
@@ -2616,6 +3105,7 @@ public class MissingAssetImporter : EditorWindow
 
         string tempPkgDir = Path.Combine(currentProjectRoot, "Temp", "MissingAssetImporter");
         Directory.CreateDirectory(tempPkgDir);
+        CleanupStaleTempPackages(tempPkgDir);
 
         string targetDisplayName = _targetObject != null ? _targetObject.name : "";
         if (string.IsNullOrWhiteSpace(targetDisplayName) && !string.IsNullOrEmpty(_targetAssetPath))
@@ -2636,8 +3126,30 @@ public class MissingAssetImporter : EditorWindow
             outputPackagePath = Path.Combine(tempPkgDir, $"{safeTargetName}_MissingAssets_{DateTime.Now:HHmmss}.unitypackage");
         }
 
-        WriteUnityPackageArchive(outputPackagePath, packageEntries);
+        WriteUnityPackageArchive(outputPackagePath, packageEntries, progress);
         return outputPackagePath;
+    }
+
+    private static void CleanupStaleTempPackages(string tempPkgDir)
+    {
+        if (string.IsNullOrEmpty(tempPkgDir) || !Directory.Exists(tempPkgDir))
+            return;
+
+        try
+        {
+            foreach (string oldFile in Directory.EnumerateFiles(tempPkgDir, "*.unitypackage", SearchOption.TopDirectoryOnly))
+            {
+                try { File.Delete(oldFile); } catch { /* ロック中ファイルは無視 */ }
+            }
+            foreach (string oldTmp in Directory.EnumerateFiles(tempPkgDir, "*.tmp", SearchOption.TopDirectoryOnly))
+            {
+                try { File.Delete(oldTmp); } catch { /* ロック中ファイルは無視 */ }
+            }
+        }
+        catch
+        {
+            // 一時フォルダ掃除の失敗は無視
+        }
     }
 
     /// <summary>
@@ -2698,29 +3210,34 @@ public class MissingAssetImporter : EditorWindow
         }
     }
 
-    private static void WriteUnityPackageArchive(string outputPackagePath, List<UnityPackageItemEntry> entries)
+    private static void WriteUnityPackageArchive(
+        string outputPackagePath,
+        List<UnityPackageItemEntry> entries,
+        ProgressTracker progress)
     {
         byte[] copyBuffer = new byte[81920];
         byte[] zeroPadding = new byte[1024];
         long unixMtime = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         int total = entries.Count;
+        string tempWritePath = outputPackagePath + ".tmp";
+        bool completed = false;
 
         try
         {
-            using (var fs = new FileStream(outputPackagePath, FileMode.Create, FileAccess.Write, FileShare.Read))
+            using (var fs = new FileStream(tempWritePath, FileMode.Create, FileAccess.Write, FileShare.Read))
             using (var gz = new GZipStream(fs, System.IO.Compression.CompressionLevel.Fastest))
             {
                 for (int i = 0; i < total; i++)
                 {
                     UnityPackageItemEntry entry = entries[i];
 
-                    EditorUtility.DisplayProgressBar(
-                        "Missing Asset Importer",
+                    progress?.Report(
                         $"unitypackage を作成中 ({i + 1}/{total}): {Path.GetFileName(entry.DestAssetPath)}",
-                        0.5f + 0.45f * ((float)(i + 1) / total));
+                        0.70f + 0.28f * ((float)(i + 1) / total),
+                        force: i == 0 || i == total - 1);
 
                     string guid = entry.Guid.ToLowerInvariant();
-                    WriteTarHeader(gz, guid + "/", 0L, (byte)'5', unixMtime);
+                    WriteTarHeader(gz, guid + "/", 0L, (byte)'5', unixMtime, zeroPadding);
 
                     byte[] pathBytes = Utf8NoBom.GetBytes(entry.DestAssetPath.Replace('\\', '/'));
                     WriteTarBytesEntry(gz, guid + "/pathname", pathBytes, zeroPadding, unixMtime);
@@ -2744,31 +3261,98 @@ public class MissingAssetImporter : EditorWindow
                 // POSIX / USTAR 終端ブロック（512 bytes × 2 のゼロ領域）
                 gz.Write(zeroPadding, 0, 1024);
             }
+
+            if (File.Exists(outputPackagePath))
+            {
+                File.Delete(outputPackagePath);
+            }
+            File.Move(tempWritePath, outputPackagePath);
+            completed = true;
         }
-        catch
+        finally
         {
-            try
+            if (!completed)
             {
-                if (File.Exists(outputPackagePath))
-                    File.Delete(outputPackagePath);
+                try
+                {
+                    if (File.Exists(tempWritePath))
+                        File.Delete(tempWritePath);
+                }
+                catch
+                {
+                    // 一時ファイル削除失敗は無視
+                }
             }
-            catch
-            {
-                // 削除失敗は無視して元例外を送出
-            }
-            throw;
         }
     }
 
-    private static void WriteTarHeader(Stream tarStream, string entryName, long fileSize, byte typeFlag, long unixMtime)
+    private static void WriteTarHeader(
+        Stream tarStream,
+        string entryName,
+        long fileSize,
+        byte typeFlag,
+        long unixMtime,
+        byte[] zeroPadding)
+    {
+        byte[] nameBytes = Utf8NoBom.GetBytes(entryName);
+        bool needsPax = nameBytes.Length > 100;
+        if (!needsPax)
+        {
+            for (int i = 0; i < nameBytes.Length; i++)
+            {
+                if (nameBytes[i] >= 0x80)
+                {
+                    needsPax = true;
+                    break;
+                }
+            }
+        }
+
+        if (needsPax)
+        {
+            // POSIX.1-2001 PAX 拡張ヘッダー（100 バイト超または非 ASCII エントリ名向け）
+            byte[] paxData = BuildPaxPathRecordBytes(entryName);
+            WriteRawUstarHeader(tarStream, "PaxHeaders.0/entry", paxData.Length, (byte)'x', unixMtime);
+            tarStream.Write(paxData, 0, paxData.Length);
+            int paxRemainder = paxData.Length % 512;
+            if (paxRemainder != 0)
+            {
+                tarStream.Write(zeroPadding, 0, 512 - paxRemainder);
+            }
+        }
+
+        WriteRawUstarHeader(tarStream, entryName, fileSize, typeFlag, unixMtime);
+    }
+
+    private static byte[] BuildPaxPathRecordBytes(string path)
+    {
+        byte[] valueBytes = Utf8NoBom.GetBytes(path);
+        // 形式: "<length> path=<value>\n"
+        int baseLen = " path=".Length + valueBytes.Length + 1;
+        int totalLen = baseLen + 1;
+        while (true)
+        {
+            int digits = totalLen.ToString().Length;
+            int nextTotal = digits + baseLen;
+            if (nextTotal == totalLen)
+                break;
+            totalLen = nextTotal;
+        }
+
+        byte[] prefixBytes = Utf8NoBom.GetBytes($"{totalLen} path=");
+        byte[] record = new byte[totalLen];
+        Buffer.BlockCopy(prefixBytes, 0, record, 0, prefixBytes.Length);
+        Buffer.BlockCopy(valueBytes, 0, record, prefixBytes.Length, valueBytes.Length);
+        record[totalLen - 1] = (byte)'\n';
+        return record;
+    }
+
+    private static void WriteRawUstarHeader(Stream tarStream, string entryName, long fileSize, byte typeFlag, long unixMtime)
     {
         byte[] header = new byte[512];
-
-        int nameLen = Math.Min(entryName.Length, 100);
-        for (int i = 0; i < nameLen; i++)
-        {
-            header[i] = (byte)entryName[i];
-        }
+        byte[] nameBytes = Utf8NoBom.GetBytes(entryName);
+        int nameLen = Math.Min(nameBytes.Length, 100);
+        Buffer.BlockCopy(nameBytes, 0, header, 0, nameLen);
 
         WriteTarOctal(header, typeFlag == (byte)'5' ? 493L : 420L, 100, 8); // 0755 or 0644
         WriteTarOctal(header, 0L, 108, 8);                                  // uid
@@ -2793,6 +3377,10 @@ public class MissingAssetImporter : EditorWindow
         header[262] = 0;
         header[263] = (byte)'0';
         header[264] = (byte)'0';
+
+        // devmajor / devminor (POSIX USTAR)
+        WriteTarOctal(header, 0L, 329, 8);
+        WriteTarOctal(header, 0L, 337, 8);
 
         long checksum = 0;
         for (int i = 0; i < 512; i++)
@@ -2850,7 +3438,7 @@ public class MissingAssetImporter : EditorWindow
         byte[] zeroPadding,
         long unixMtime)
     {
-        WriteTarHeader(tarStream, entryName, content.Length, (byte)'0', unixMtime);
+        WriteTarHeader(tarStream, entryName, content.Length, (byte)'0', unixMtime, zeroPadding);
         if (content.Length > 0)
         {
             tarStream.Write(content, 0, content.Length);
@@ -2873,7 +3461,7 @@ public class MissingAssetImporter : EditorWindow
         using (var inStream = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
         {
             long fileLength = inStream.Length;
-            WriteTarHeader(tarStream, entryName, fileLength, (byte)'0', unixMtime);
+            WriteTarHeader(tarStream, entryName, fileLength, (byte)'0', unixMtime, zeroPadding);
 
             long remaining = fileLength;
             while (remaining > 0)
@@ -2920,8 +3508,18 @@ public class MissingAssetImporter : EditorWindow
             sb.Append(Array.IndexOf(invalid, c) >= 0 ? '_' : c);
         }
 
-        string cleaned = sb.ToString().Trim();
-        return string.IsNullOrEmpty(cleaned) ? "MissingAssets" : cleaned;
+        string cleaned = sb.ToString().Trim().TrimEnd('.');
+        if (cleaned.Length > 64)
+        {
+            cleaned = cleaned.Substring(0, 64).Trim().TrimEnd('.');
+        }
+        if (string.IsNullOrEmpty(cleaned))
+            return "MissingAssets";
+
+        if (WindowsReservedNames.Contains(cleaned))
+            cleaned = "_" + cleaned;
+
+        return cleaned;
     }
 
     private string ComputeDesiredDestPath(string srcRelPath)
@@ -2931,7 +3529,9 @@ public class MissingAssetImporter : EditorWindow
             return srcRelPath.Replace('\\', '/');
         }
 
-        string baseFolder = _customDestFolder.Replace('\\', '/').TrimEnd('/');
+        string baseFolder = TryNormalizeCustomDestFolder(_customDestFolder, out string norm, out _)
+            ? norm
+            : "Assets/ImportedMissing";
         string inner = srcRelPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
             ? srcRelPath.Substring("Assets/".Length)
             : srcRelPath;
@@ -2945,6 +3545,7 @@ public class MissingAssetImporter : EditorWindow
     private static string ResolveConflictSafePath(
         string desiredAssetPath,
         string incomingGuid,
+        bool isDirectory,
         string currentProjectRoot,
         HashSet<string> reservedDestPaths,
         out bool renamed)
@@ -2952,8 +3553,9 @@ public class MissingAssetImporter : EditorWindow
         renamed = false;
         string fullDesired = Path.Combine(currentProjectRoot, desiredAssetPath.Replace('/', Path.DirectorySeparatorChar));
         bool reservedAlready = reservedDestPaths != null && reservedDestPaths.Contains(desiredAssetPath);
+        bool existsOnDisk = File.Exists(fullDesired) || Directory.Exists(fullDesired) || File.Exists(fullDesired + ".meta");
 
-        if (!reservedAlready && !File.Exists(fullDesired) && !Directory.Exists(fullDesired))
+        if (!reservedAlready && !existsOnDisk)
         {
             return desiredAssetPath;
         }
@@ -2975,26 +3577,25 @@ public class MissingAssetImporter : EditorWindow
         // 別アセットが同名で存在するため、ユニークな別名にして既存アセットの上書きを防止
         renamed = true;
         string dir = Path.GetDirectoryName(desiredAssetPath)?.Replace('\\', '/') ?? "Assets";
-        string baseName = Path.GetFileNameWithoutExtension(desiredAssetPath);
-        string ext = Path.GetExtension(desiredAssetPath);
+        string baseName = isDirectory
+            ? Path.GetFileName(desiredAssetPath)
+            : Path.GetFileNameWithoutExtension(desiredAssetPath);
+        string ext = isDirectory ? "" : Path.GetExtension(desiredAssetPath);
 
-        int counter = 1;
-        while (true)
+        for (int counter = 1; counter < 100000; counter++)
         {
             string candidate = $"{dir}/{baseName} ({counter}){ext}";
             if (reservedDestPaths != null && reservedDestPaths.Contains(candidate))
-            {
-                counter++;
                 continue;
-            }
 
             string candidateFull = Path.Combine(currentProjectRoot, candidate.Replace('/', Path.DirectorySeparatorChar));
             if (!File.Exists(candidateFull) && !Directory.Exists(candidateFull) && !File.Exists(candidateFull + ".meta"))
             {
                 return candidate;
             }
-            counter++;
         }
+
+        throw new IOException($"重複回避用の保存先パスを生成できませんでした: {desiredAssetPath}");
     }
 
     private static void ReimportAssetPathsOrdered(IEnumerable<string> paths)
@@ -3012,10 +3613,17 @@ public class MissingAssetImporter : EditorWindow
 
         foreach (string p in validPaths)
         {
-            string full = Path.GetFullPath(p);
-            if (File.Exists(full))
+            string full = GetCurrentProjectFullPath(p);
+            if (!string.IsNullOrEmpty(full) && File.Exists(full))
             {
-                AssetDatabase.ImportAsset(p, ImportAssetOptions.ForceUpdate);
+                try
+                {
+                    AssetDatabase.ImportAsset(p, ImportAssetOptions.ForceUpdate);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[MissingAssetImporter] 再インポートに失敗しました ({p}): {ex.Message}");
+                }
             }
         }
 
@@ -3023,7 +3631,7 @@ public class MissingAssetImporter : EditorWindow
         // まだ BrokenPrefabAsset のままの .prefab を最大 3 回まで追加再インポートする
         var remainingBroken = validPaths
             .Where(p => p.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) &&
-                        File.Exists(Path.GetFullPath(p)) &&
+                        File.Exists(GetCurrentProjectFullPath(p)) &&
                         IsBrokenPrefabAssetAtPath(p))
             .ToList();
 
@@ -3032,7 +3640,14 @@ public class MissingAssetImporter : EditorWindow
         {
             foreach (string p in remainingBroken)
             {
-                AssetDatabase.ImportAsset(p, ImportAssetOptions.ForceUpdate);
+                try
+                {
+                    AssetDatabase.ImportAsset(p, ImportAssetOptions.ForceUpdate);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[MissingAssetImporter] Broken Prefab の再インポートに失敗しました ({p}): {ex.Message}");
+                }
             }
 
             remainingBroken = remainingBroken
@@ -3079,8 +3694,8 @@ public class MissingAssetImporter : EditorWindow
 
         try
         {
-            string full = Path.GetFullPath(path);
-            if (File.Exists(full) || Directory.Exists(full))
+            string full = GetCurrentProjectFullPath(path);
+            if (!string.IsNullOrEmpty(full) && (File.Exists(full) || Directory.Exists(full)))
             {
                 existingAssetPath = path;
                 return true;
@@ -3100,7 +3715,7 @@ public class MissingAssetImporter : EditorWindow
                 string sub = path.Length > prefix.Length ? path.Substring(prefix.Length).TrimStart('/') : "";
                 string resolvedTarget = string.IsNullOrEmpty(sub)
                     ? pkgInfo.resolvedPath
-                    : Path.Combine(pkgInfo.resolvedPath, sub);
+                    : Path.Combine(pkgInfo.resolvedPath, sub.Replace('/', Path.DirectorySeparatorChar));
 
                 if (File.Exists(resolvedTarget) || Directory.Exists(resolvedTarget))
                 {
@@ -3120,18 +3735,41 @@ public class MissingAssetImporter : EditorWindow
         {
             byte[] buffer = new byte[512];
             int read;
+            long fileLen;
             using (var fs = new FileStream(metaPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
+                fileLen = fs.Length;
                 read = fs.Read(buffer, 0, buffer.Length);
             }
             if (read <= 0) return false;
 
-            string head = Encoding.UTF8.GetString(buffer, 0, read);
+            int offset = (read >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF) ? 3 : 0;
+            string head = Encoding.UTF8.GetString(buffer, offset, read - offset);
             Match m = MetaOwnGuidRegex.Match(head);
             if (m.Success)
             {
                 guid = m.Groups[1].Value.ToLowerInvariant();
                 return true;
+            }
+
+            // ヘッダー先頭 512 バイトに収まらなかった場合のフォールバック（最大 64 行）
+            if (fileLen > buffer.Length)
+            {
+                using (var fs = new FileStream(metaPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs, Encoding.UTF8, true))
+                {
+                    for (int lineNo = 0; lineNo < 64; lineNo++)
+                    {
+                        string line = sr.ReadLine();
+                        if (line == null) break;
+                        Match lm = MetaOwnGuidRegex.Match(line);
+                        if (lm.Success)
+                        {
+                            guid = lm.Groups[1].Value.ToLowerInvariant();
+                            return true;
+                        }
+                    }
+                }
             }
         }
         catch
@@ -3211,6 +3849,43 @@ public class MissingAssetImporter : EditorWindow
         }
     }
 
+    private static string GetCurrentProjectRoot()
+    {
+        return Directory.GetParent(Application.dataPath)?.FullName ?? "";
+    }
+
+    private static string GetCurrentProjectFullPath(string assetRelPath)
+    {
+        if (string.IsNullOrEmpty(assetRelPath)) return "";
+        try
+        {
+            string projectRoot = GetCurrentProjectRoot();
+            if (string.IsNullOrEmpty(projectRoot))
+                return Path.GetFullPath(assetRelPath);
+
+            return Path.GetFullPath(Path.Combine(projectRoot, assetRelPath.Replace('/', Path.DirectorySeparatorChar)));
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static bool IsSubPathOf(string candidatePath, string baseDir)
+    {
+        if (string.IsNullOrEmpty(candidatePath) || string.IsNullOrEmpty(baseDir)) return false;
+        try
+        {
+            string normBase = NormalizeFullPathKey(baseDir) + "/";
+            string normCandidate = NormalizeFullPathKey(candidatePath);
+            return normCandidate.StartsWith(normBase, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static string GetRelativePathNormalized(string basePath, string fullPath)
     {
         string normBase = Path.GetFullPath(basePath).TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
@@ -3244,12 +3919,45 @@ public class MissingAssetImporter : EditorWindow
         }
     }
 
-    private static bool IsValidCustomDestFolder(string folder)
+    private static bool TryNormalizeCustomDestFolder(string rawFolder, out string normalized, out string errorMessage)
     {
-        if (string.IsNullOrWhiteSpace(folder)) return false;
-        string norm = folder.Replace('\\', '/').Trim('/');
-        return string.Equals(norm, "Assets", StringComparison.OrdinalIgnoreCase) ||
-               norm.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase);
+        normalized = null;
+        errorMessage = null;
+
+        if (string.IsNullOrWhiteSpace(rawFolder))
+        {
+            errorMessage = "保存先フォルダは 'Assets' から始まる有効なパスを指定してください。";
+            return false;
+        }
+
+        string[] segments = rawFolder.Trim().Replace('\\', '/').Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0 || !string.Equals(segments[0], "Assets", StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = "保存先フォルダは 'Assets' または 'Assets/...' の形式で指定してください。";
+            return false;
+        }
+
+        char[] invalidChars = Path.GetInvalidFileNameChars();
+        segments[0] = "Assets";
+
+        for (int i = 1; i < segments.Length; i++)
+        {
+            string seg = segments[i].Trim();
+            if (string.IsNullOrEmpty(seg) || seg == "." || seg == "..")
+            {
+                errorMessage = "保存先フォルダに '.' や '..' などの相対指定は使用できません。";
+                return false;
+            }
+            if (seg.IndexOfAny(invalidChars) >= 0 || seg.EndsWith(".", StringComparison.Ordinal) || WindowsReservedNames.Contains(seg))
+            {
+                errorMessage = $"保存先フォルダに無効なフォルダ名が含まれています: '{seg}'";
+                return false;
+            }
+            segments[i] = seg;
+        }
+
+        normalized = string.Join("/", segments);
+        return true;
     }
 
     private void SetStatus(string msg, MessageType type)

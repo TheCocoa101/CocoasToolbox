@@ -1,7 +1,7 @@
 #if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Reflection;
 using UnityEditor;
 using UnityEngine;
 
@@ -15,11 +15,10 @@ using UnityEngine;
 public class ArmatureTransfer : EditorWindow
 {
     // ─────────────────────────────────────────────────────────
-    //  定数
+    //  型検索キャッシュ（ドメインリロード時に自動リセット）
     // ─────────────────────────────────────────────────────────
 
-    private const float HEADER_H = 38f;
-    private const float STATUS_H = 40f;
+    private static readonly Dictionary<string, Type> _componentTypeCache = new Dictionary<string, Type>();
 
     // ─────────────────────────────────────────────────────────
     //  Source / Destination
@@ -69,7 +68,7 @@ public class ArmatureTransfer : EditorWindow
     // ─────────────────────────────────────────────────────────
 
     private bool _foldLog = false;
-    private List<string> _logLines = new List<string>();
+    private readonly List<string> _logLines = new List<string>();
 
     // ─────────────────────────────────────────────────────────
     //  メニュー登録
@@ -166,6 +165,10 @@ public class ArmatureTransfer : EditorWindow
                 "Original Armature 配下の全ボーンを走査し、衣装側の同名ボーンへコピーします。",
                 MessageType.None);
         }
+        else if (!ValidateTargets(out string targetError))
+        {
+            EditorGUILayout.HelpBox(targetError, MessageType.Error);
+        }
     }
 
     // ─────────────────────────────────────────────────────────
@@ -202,7 +205,7 @@ public class ArmatureTransfer : EditorWindow
             if (_copyComponents)
             {
                 EditorGUILayout.HelpBox(
-                    "ボーンに付属する全コンポーネントをコピーします。\n" +
+                    "ボーンに付属する全コンポーネントをコピーします（同型の既存コンポーネントは上書きされます）。\n" +
                     "VRCPhysBone / VRCPhysBoneCollider は下の専用オプションで制御されるため除外されます。",
                     MessageType.None);
             }
@@ -224,10 +227,23 @@ public class ArmatureTransfer : EditorWindow
 
             if (_copyPhysBone)
             {
-                EditorGUILayout.HelpBox(
-                    "VRCPhysBone と VRCPhysBoneCollider を同名ボーンにコピーします。\n" +
-                    "既存のコンポーネントがある場合は上書きされます。",
-                    MessageType.None);
+                bool hasPhysBone = FindComponentTypeByName("VRCPhysBone") != null
+                    || FindComponentTypeByName("VRCPhysBoneCollider") != null;
+
+                if (!hasPhysBone)
+                {
+                    EditorGUILayout.HelpBox(
+                        "VRCPhysBone / VRCPhysBoneCollider がプロジェクト内に見つかりません。\n" +
+                        "VRChat SDK が未導入の可能性があります。",
+                        MessageType.Warning);
+                }
+                else
+                {
+                    EditorGUILayout.HelpBox(
+                        "VRCPhysBone と VRCPhysBoneCollider を同名ボーンにコピーします。\n" +
+                        "既存のコンポーネントがある場合は上書きされます。",
+                        MessageType.None);
+                }
             }
         }
     }
@@ -261,17 +277,19 @@ public class ArmatureTransfer : EditorWindow
 
     private void DrawApplyButton()
     {
-        bool canApply = _srcArmature != null && _dstArmature != null
-            && (_copyPos || _copyRot || _copyScale || _copyComponents || _copyPhysBone || _copyMissingObjects);
+        bool hasAnyOption = _copyPos || _copyRot || _copyScale || _copyComponents || _copyPhysBone || _copyMissingObjects;
+        bool targetsValid = ValidateTargets(out _);
+        bool canApply = targetsValid && hasAnyOption;
 
-        GUI.enabled = canApply;
-        if (GUILayout.Button("✦  Armature Transfer 適用  ✦", GUILayout.Height(30f)))
+        using (new EditorGUI.DisabledScope(!canApply))
         {
-            ApplyTransfer();
+            if (GUILayout.Button("✦  Armature Transfer 適用  ✦", GUILayout.Height(30f)))
+            {
+                ApplyTransfer();
+            }
         }
-        GUI.enabled = true;
 
-        if (!canApply && _srcArmature != null && _dstArmature != null)
+        if (targetsValid && !hasAnyOption)
         {
             EditorGUILayout.HelpBox(
                 "コピーする項目が何も選択されていません。",
@@ -287,8 +305,16 @@ public class ArmatureTransfer : EditorWindow
     {
         if (_logLines.Count == 0) return;
 
+        EditorGUILayout.BeginHorizontal();
         _foldLog = EditorGUILayout.Foldout(_foldLog,
             $"結果ログ ({_logLines.Count} 件)", true);
+        if (GUILayout.Button("クリア", EditorStyles.miniButton, GUILayout.Width(48f)))
+        {
+            _logLines.Clear();
+            EditorGUILayout.EndHorizontal();
+            return;
+        }
+        EditorGUILayout.EndHorizontal();
 
         if (_foldLog)
         {
@@ -301,6 +327,42 @@ public class ArmatureTransfer : EditorWindow
     }
 
     // ─────────────────────────────────────────────────────────
+    //  入力バリデーション
+    // ─────────────────────────────────────────────────────────
+
+    private bool ValidateTargets(out string errorMessage)
+    {
+        if (_srcArmature == null)
+        {
+            errorMessage = "コピー元 Armature が未設定です。";
+            return false;
+        }
+        if (_dstArmature == null)
+        {
+            errorMessage = "コピー先 Armature が未設定です。";
+            return false;
+        }
+        if (_srcArmature == _dstArmature)
+        {
+            errorMessage = "コピー元とコピー先に同じオブジェクトが指定されています。";
+            return false;
+        }
+        if (_dstArmature.IsChildOf(_srcArmature) || _srcArmature.IsChildOf(_dstArmature))
+        {
+            errorMessage = "コピー元とコピー先が親子関係になっています。独立した階層を指定してください。";
+            return false;
+        }
+        if (EditorUtility.IsPersistent(_dstArmature))
+        {
+            errorMessage = "コピー先に Prefab アセットは直接指定できません。シーン上のオブジェクトを指定してください。";
+            return false;
+        }
+
+        errorMessage = null;
+        return true;
+    }
+
+    // ─────────────────────────────────────────────────────────
     //  ロジック — 適用処理
     // ─────────────────────────────────────────────────────────
 
@@ -309,14 +371,9 @@ public class ArmatureTransfer : EditorWindow
         _logLines.Clear();
         _foldLog = true;
 
-        if (_srcArmature == null)
+        if (!ValidateTargets(out string targetError))
         {
-            SetStatus("コピー元 Armature が未設定です", MessageType.Warning);
-            return;
-        }
-        if (_dstArmature == null)
-        {
-            SetStatus("コピー先 Armature が未設定です", MessageType.Warning);
+            SetStatus(targetError, MessageType.Warning);
             return;
         }
         if (!_copyPos && !_copyRot && !_copyScale && !_copyComponents && !_copyPhysBone && !_copyMissingObjects)
@@ -325,37 +382,60 @@ public class ArmatureTransfer : EditorWindow
             return;
         }
 
-        // VRC PhysBone
-        var physBoneTypeNames = new List<string>();
+        // VRC PhysBone 系の型を事前解決（キャッシュ利用）
+        Type physBoneType = FindComponentTypeByName("VRCPhysBone");
+        Type colliderType = FindComponentTypeByName("VRCPhysBoneCollider");
+
+        var physBoneTypes = new List<Type>();
         if (_copyPhysBone)
         {
-            physBoneTypeNames.Add("VRCPhysBone");
-            physBoneTypeNames.Add("VRCPhysBoneCollider");
+            if (physBoneType != null) physBoneTypes.Add(physBoneType);
+            if (colliderType != null) physBoneTypes.Add(colliderType);
         }
 
-        // ── コピー先の全ボーンを辞書化 ──
-        var dstBones = new Dictionary<string, Transform>();
+        // ── コピー先の全ボーンを辞書化（同名ボーン対応のため List で保持）──
+        var dstBones = new Dictionary<string, List<Transform>>();
         CollectBonesByName(_dstArmature, dstBones);
+        var matchedDstBones = new HashSet<Transform>();
+
+        int totalSrcBones = CountDescendantBones(_srcArmature);
+        int processedBones = 0;
+        bool showProgress = totalSrcBones >= 50;
 
         int boneCount = 0;
         int generalCompCount = 0;
         int physBoneCompCount = 0;
         int createdObjCount = 0;
+        int warningCount = 0;
 
         Undo.SetCurrentGroupName("Armature Transfer");
         int undoGroup = Undo.GetCurrentGroup();
 
-        CopyBonesRecursive(
-            _srcArmature, _dstArmature, dstBones,
-            physBoneTypeNames,
-            ref boneCount, ref generalCompCount, ref physBoneCompCount,
-            ref createdObjCount);
-
-        Undo.CollapseUndoOperations(undoGroup);
+        try
+        {
+            CopyBonesRecursive(
+                _srcArmature, _dstArmature, dstBones, matchedDstBones,
+                physBoneType, colliderType, physBoneTypes,
+                totalSrcBones, showProgress, ref processedBones,
+                ref boneCount, ref generalCompCount, ref physBoneCompCount,
+                ref createdObjCount, ref warningCount);
+        }
+        catch (Exception ex)
+        {
+            warningCount++;
+            _logLines.Add($"  [エラー] 処理中に例外が発生しました: {ex.Message}");
+            Debug.LogException(ex);
+        }
+        finally
+        {
+            Undo.CollapseUndoOperations(undoGroup);
+            if (showProgress)
+                EditorUtility.ClearProgressBar();
+        }
 
         // ── 結果メッセージ ──
         var parts = new List<string>();
-        if (_copyPos || _copyRot || _copyScale)
+        if (boneCount > 0)
             parts.Add($"{boneCount} ボーンに Transform をコピー");
         if (generalCompCount > 0)
             parts.Add($"{generalCompCount} 件のコンポーネントをコピー");
@@ -363,36 +443,52 @@ public class ArmatureTransfer : EditorWindow
             parts.Add($"{physBoneCompCount} 件の VRC PhysBone 系コンポーネントをコピー");
         if (createdObjCount > 0)
             parts.Add($"{createdObjCount} 件のオブジェクトを新規作成");
+        if (warningCount > 0)
+            parts.Add($"{warningCount} 件の警告");
 
         string result = string.Join("、", parts);
-        if (string.IsNullOrEmpty(result))
+        MessageType msgType;
+        if (parts.Count == 0)
+        {
             result = "コピー対象のボーンが見つかりませんでした";
+            msgType = MessageType.Warning;
+        }
+        else
+        {
+            msgType = warningCount > 0 ? MessageType.Warning : MessageType.Info;
+        }
 
-        SetStatus(result, MessageType.Info);
+        SetStatus(result, msgType);
         Debug.Log($"[ArmatureTransfer] {result}");
     }
 
     /// <summary>
     /// src の local Transform 値を dst にそのままコピーする。
     /// 素体・衣装ともに同名のボーン階層を持つ前提のため、
-    /// localPosition / localRotation / localScale を直接コピーするのが正しい。
-    /// （ワールド座標変換方式は親階層がズレると誤差が生じるため使用しない）
+    /// localPosition / localRotation / localScale を直接コピーする。
+    /// NaN / Infinity を含む異常値は安全のためコピーしない。
     /// </summary>
-    private void SetWorldTransform(Transform dst, Transform src)
+    private void CopyLocalTransform(Transform dst, Transform src, bool forceAll = false)
     {
-        if (_copyPos)
+        if (forceAll || _copyPos)
         {
-            dst.localPosition = src.localPosition;
+            Vector3 pos = src.localPosition;
+            if (IsValidVector3(pos))
+                dst.localPosition = pos;
         }
 
-        if (_copyRot)
+        if (forceAll || _copyRot)
         {
-            dst.localRotation = src.localRotation;
+            Quaternion rot = src.localRotation;
+            if (IsValidQuaternion(rot))
+                dst.localRotation = rot;
         }
 
-        if (_copyScale)
+        if (forceAll || _copyScale)
         {
-            dst.localScale = src.localScale;
+            Vector3 scale = src.localScale;
+            if (IsValidVector3(scale))
+                dst.localScale = scale;
         }
     }
 
@@ -413,7 +509,7 @@ public class ArmatureTransfer : EditorWindow
         idx = name.LastIndexOf('|');
         if (idx >= 0) name = name.Substring(idx + 1);
 
-        name = name.ToLower().Trim();
+        name = name.ToLowerInvariant().Trim();
 
         // Hip / Hips の表記揺れを統一
         if (name == "hips") name = "hip";
@@ -422,19 +518,107 @@ public class ArmatureTransfer : EditorWindow
     }
 
     // ─────────────────────────────────────────────────────────
-    //  ボーン収集
+    //  ボーン収集・マッチング
     // ─────────────────────────────────────────────────────────
 
-    private void CollectBonesByName(Transform root, Dictionary<string, Transform> dict)
+    private static int CountDescendantBones(Transform root)
+    {
+        int count = 0;
+        var stack = new Stack<Transform>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            var cur = stack.Pop();
+            for (int i = 0; i < cur.childCount; i++)
+            {
+                count++;
+                stack.Push(cur.GetChild(i));
+            }
+        }
+        return count;
+    }
+
+    private static void CollectBonesByName(Transform root, Dictionary<string, List<Transform>> dict)
     {
         foreach (Transform t in root.GetComponentsInChildren<Transform>(true))
         {
-            // Armature ルート自身は辞書に含めない（ルートはdstParentとして別途扱う）
+            // Armature ルート自身は辞書に含めない（ルートは dstParent として別途扱う）
             if (t == root) continue;
             string norm = NormalizeBoneName(t.name);
-            if (!dict.ContainsKey(norm))
-                dict[norm] = t;
+            if (!dict.TryGetValue(norm, out var list))
+            {
+                list = new List<Transform>();
+                dict[norm] = list;
+            }
+            list.Add(t);
         }
+    }
+
+    /// <summary>
+    /// 同名ボーンが存在する場合でも階層構造を考慮して最適なコピー先ボーンを解決する。
+    /// 優先順位:
+    /// 1) dstParent の直下にある未割当の同名ボーン
+    /// 2) dstParent 配下にある未割当の同名ボーン
+    /// 3) 親ボーン名が一致する未割当の同名ボーン
+    /// 4) その他、最初に見つかった未割当の同名ボーン
+    /// </summary>
+    private static Transform FindMatchingDstBone(
+        Transform src,
+        Transform dstParent,
+        string normName,
+        Dictionary<string, List<Transform>> dstMap,
+        HashSet<Transform> matchedDstBones,
+        out bool alreadyMatchedDuplicate)
+    {
+        alreadyMatchedDuplicate = false;
+
+        // 1) dstParent の直下の子を最優先
+        if (dstParent != null)
+        {
+            for (int i = 0; i < dstParent.childCount; i++)
+            {
+                Transform child = dstParent.GetChild(i);
+                if (!matchedDstBones.Contains(child) && NormalizeBoneName(child.name) == normName)
+                    return child;
+            }
+        }
+
+        if (!dstMap.TryGetValue(normName, out var candidates) || candidates.Count == 0)
+            return null;
+
+        // 未割当の候補のみを抽出
+        Transform fallback = null;
+        Transform sameParentNameMatch = null;
+        string srcParentNorm = src.parent != null ? NormalizeBoneName(src.parent.name) : "";
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Transform c = candidates[i];
+            if (c == null || matchedDstBones.Contains(c)) continue;
+
+            // 2) dstParent 配下の候補
+            if (dstParent != null && c.IsChildOf(dstParent))
+                return c;
+
+            // 3) 親ボーン名が一致する候補
+            if (sameParentNameMatch == null && c.parent != null
+                && !string.IsNullOrEmpty(srcParentNorm)
+                && NormalizeBoneName(c.parent.name) == srcParentNorm)
+            {
+                sameParentNameMatch = c;
+            }
+
+            // 4) フォールバック候補
+            if (fallback == null)
+                fallback = c;
+        }
+
+        if (sameParentNameMatch != null) return sameParentNameMatch;
+        if (fallback != null) return fallback;
+
+        // 候補は存在したが全て既に別ボーンに割当済み
+        alreadyMatchedDuplicate = true;
+        return null;
     }
 
     // ─────────────────────────────────────────────────────────
@@ -444,25 +628,45 @@ public class ArmatureTransfer : EditorWindow
     private void CopyBonesRecursive(
         Transform src,
         Transform dstParent,
-        Dictionary<string, Transform> dstMap,
-        List<string> physBoneTypeNames,
+        Dictionary<string, List<Transform>> dstMap,
+        HashSet<Transform> matchedDstBones,
+        Type physBoneType,
+        Type colliderType,
+        List<Type> physBoneTypes,
+        int totalSrcBones,
+        bool showProgress,
+        ref int processedBones,
         ref int boneCount,
         ref int generalCompCount,
         ref int physBoneCompCount,
-        ref int createdObjCount)
+        ref int createdObjCount,
+        ref int warningCount)
     {
+        if (src == null) return;
+
         Transform dst = null;
         bool created = false;
 
-        // ルートオブジェクト（ユーザーが指定したArmature自体）はコピーから除外する
+        // ルートオブジェクト（ユーザーが指定した Armature 自体）はコピーから除外する
         bool isRoot = (src == _srcArmature);
         string normName = NormalizeBoneName(src.name);
 
         if (!isRoot)
         {
-            if (dstMap.TryGetValue(normName, out dst))
+            processedBones++;
+            if (showProgress && (processedBones % 10 == 0 || processedBones == totalSrcBones))
             {
-                // 同名ボーンが存在する場合
+                EditorUtility.DisplayProgressBar(
+                    "Armature Transfer",
+                    $"処理中: {src.name} ({processedBones}/{totalSrcBones})",
+                    totalSrcBones > 0 ? (float)processedBones / totalSrcBones : 1f);
+            }
+
+            dst = FindMatchingDstBone(src, dstParent, normName, dstMap, matchedDstBones, out bool duplicateUsed);
+
+            if (dst != null)
+            {
+                matchedDstBones.Add(dst);
             }
             else if (_copyMissingObjects && dstParent != null)
             {
@@ -470,22 +674,35 @@ public class ArmatureTransfer : EditorWindow
                 var newObj = new GameObject(src.name);
                 Undo.RegisterCreatedObjectUndo(newObj, "Armature Transfer: Create " + src.name);
                 newObj.transform.SetParent(dstParent, false);
-                // ワールド座標を一致させる
-                SetWorldTransform(newObj.transform, src);
+                newObj.SetActive(src.gameObject.activeSelf);
+
+                // 新規オブジェクトはコピー元のローカル Transform で初期化
+                CopyLocalTransform(newObj.transform, src, forceAll: true);
+                EditorUtility.SetDirty(newObj);
+
                 dst = newObj.transform;
-                dstMap[normName] = dst;
+                matchedDstBones.Add(dst);
+                if (!dstMap.TryGetValue(normName, out var list))
+                {
+                    list = new List<Transform>();
+                    dstMap[normName] = list;
+                }
+                list.Add(dst);
+
                 createdObjCount++;
                 created = true;
-                _logLines.Add($"  {src.name}  [新規作成]  parent={dstParent.name}");
             }
             else
             {
-                _logLines.Add($"  {src.name}  [スキップ] コピー先に該当ボーンがありません");
+                string reason = duplicateUsed
+                    ? "同名ボーンは既に割当済み（重複）"
+                    : "コピー先に該当ボーンがありません";
+                _logLines.Add($"  {src.name}  [スキップ] {reason}");
             }
         }
         else
         {
-            // ルート自身の場合はコピー先のルートをdstParentの引き継ぎ用にする
+            // ルート自身の場合はコピー先のルートを dstParent の引き継ぎ用にする
             dst = dstParent;
         }
 
@@ -493,15 +710,12 @@ public class ArmatureTransfer : EditorWindow
         {
             bool transformCopied = false;
 
-            // ── Transform コピー（ワールド座標一致方式）──
-            // 親階層が異なっていてもワールド Position/Rotation/Scale が
-            // 素体側と一致するように local 値を逆算してセットする
+            // ── ローカル Transform コピー ──
             if (!created && (_copyPos || _copyRot || _copyScale))
             {
                 Undo.RecordObject(dst, "Armature Transfer: " + src.name);
-
-                SetWorldTransform(dst, src);
-
+                CopyLocalTransform(dst, src, forceAll: false);
+                PrefabUtility.RecordPrefabInstancePropertyModifications(dst);
                 EditorUtility.SetDirty(dst);
                 boneCount++;
                 transformCopied = true;
@@ -511,20 +725,27 @@ public class ArmatureTransfer : EditorWindow
             int genCopied = 0;
             if (_copyComponents)
             {
-                genCopied = CopyAllComponents(src, dst);
+                genCopied = CopyAllComponents(src, dst, physBoneType, colliderType, ref warningCount);
                 generalCompCount += genCopied;
             }
 
             // ── VRC PhysBone コピー ──
             int pbCopied = 0;
-            if (_copyPhysBone && physBoneTypeNames.Count > 0)
+            if (_copyPhysBone && physBoneTypes.Count > 0)
             {
-                pbCopied = CopyComponentsByTypeNames(src, dst, physBoneTypeNames);
+                pbCopied = CopyComponentsByTypes(src, dst, physBoneTypes, ref warningCount);
                 physBoneCompCount += pbCopied;
             }
 
             // ログ出力
-            if (!created && (transformCopied || genCopied > 0 || pbCopied > 0))
+            if (created)
+            {
+                var createdParts = new List<string> { $"新規作成 parent={dstParent.name}" };
+                if (genCopied > 0) createdParts.Add($"Component×{genCopied}");
+                if (pbCopied > 0)  createdParts.Add($"PhysBone×{pbCopied}");
+                _logLines.Add($"  {src.name}  [{string.Join(", ", createdParts)}]");
+            }
+            else if (transformCopied || genCopied > 0 || pbCopied > 0)
             {
                 var logParts = new List<string>();
                 if (transformCopied)
@@ -549,13 +770,15 @@ public class ArmatureTransfer : EditorWindow
         // dst が null（スキップされた場合）は dstParent を引き継ぐことで
         // 孫ボーンのマッチングが途切れないようにする。
         Transform nextParent = dst ?? dstParent;
-        for (int i = 0; i < src.childCount; i++)
+        int childCount = src.childCount;
+        for (int i = 0; i < childCount; i++)
         {
             CopyBonesRecursive(
-                src.GetChild(i), nextParent, dstMap,
-                physBoneTypeNames,
+                src.GetChild(i), nextParent, dstMap, matchedDstBones,
+                physBoneType, colliderType, physBoneTypes,
+                totalSrcBones, showProgress, ref processedBones,
                 ref boneCount, ref generalCompCount, ref physBoneCompCount,
-                ref createdObjCount);
+                ref createdObjCount, ref warningCount);
         }
     }
 
@@ -564,138 +787,248 @@ public class ArmatureTransfer : EditorWindow
     // ─────────────────────────────────────────────────────────
 
     /// <summary>
-    /// VRCPhysBone / VRCPhysBoneCollider / Transform 以外の
+    /// VRCPhysBone / VRCPhysBoneCollider / Transform (RectTransform含む) 以外の
     /// 全コンポーネントを src から dst にコピーする。
-    /// 既存コンポーネントがある場合は上書き（既存を削除して追加）。
+    /// 同型コンポーネントが複数ある場合も正しくすべてコピーし、既存コンポーネントは可能な限り再利用して上書きする。
     /// </summary>
-    /// <returns>コピーしたコンポーネント数</returns>
-    private int CopyAllComponents(Transform src, Transform dst)
+    private int CopyAllComponents(
+        Transform src,
+        Transform dst,
+        Type physBoneType,
+        Type colliderType,
+        ref int warningCount)
     {
-        // VRC PhysBone 系の型を取得（専用オプションで制御するため除外）
-        Type physBoneType   = FindTypeByName("VRCPhysBone");
-        Type colliderType   = FindTypeByName("VRCPhysBoneCollider");
+        var typeOrder = new List<Type>();
+        var grouped = new Dictionary<Type, List<Component>>();
 
-        int count = 0;
         var srcComps = src.GetComponents<Component>();
         foreach (var srcComp in srcComps)
         {
             if (srcComp == null) continue;
             Type compType = srcComp.GetType();
 
-            // Transform は常にスキップ
-            if (compType == typeof(Transform)) continue;
+            // Transform / RectTransform は常にスキップ
+            if (typeof(Transform).IsAssignableFrom(compType)) continue;
 
             // VRC PhysBone 系はスキップ（専用オプション側で処理）
             if (physBoneType != null && physBoneType.IsAssignableFrom(compType)) continue;
             if (colliderType != null && colliderType.IsAssignableFrom(compType)) continue;
 
-            // 既存コンポーネントを削除して上書き
-            var existing = dst.GetComponent(compType);
-            if (existing != null)
+            if (!grouped.TryGetValue(compType, out var list))
             {
-                Undo.DestroyObjectImmediate(existing);
+                list = new List<Component>();
+                grouped[compType] = list;
+                typeOrder.Add(compType);
             }
+            list.Add(srcComp);
+        }
 
-            var dstComp = Undo.AddComponent(dst.gameObject, compType);
-            if (dstComp != null)
-            {
-                EditorUtility.CopySerialized(srcComp, dstComp);
-                EditorUtility.SetDirty(dst.gameObject);
-                count++;
-            }
+        int count = 0;
+        for (int i = 0; i < typeOrder.Count; i++)
+        {
+            Type compType = typeOrder[i];
+            count += CopyComponentGroup(src, dst, compType, grouped[compType], ref warningCount);
         }
         return count;
     }
 
     // ─────────────────────────────────────────────────────────
-    //  型名指定コンポーネントコピー（VRC PhysBone 専用）
+    //  型指定コンポーネントコピー（VRC PhysBone 専用）
     // ─────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// 指定した型名リストに一致するコンポーネントを src から dst にコピーする。
-    /// 既存コンポーネントがある場合は上書き（既存を削除して追加）。
-    /// </summary>
-    /// <returns>コピーしたコンポーネント数</returns>
-    private int CopyComponentsByTypeNames(
-        Transform src, Transform dst, List<string> typeNames)
+    private int CopyComponentsByTypes(
+        Transform src,
+        Transform dst,
+        List<Type> targetTypes,
+        ref int warningCount)
     {
         int count = 0;
-        foreach (var typeName in typeNames)
+        for (int i = 0; i < targetTypes.Count; i++)
         {
-            Type compType = FindTypeByName(typeName);
-            if (compType == null) continue;
+            Type baseType = targetTypes[i];
+            if (baseType == null) continue;
 
-            var srcComps = src.GetComponents(compType);
-            foreach (var srcComp in srcComps)
+            var srcComps = src.GetComponents(baseType);
+            if (srcComps == null || srcComps.Length == 0) continue;
+
+            // 実際の具象型ごとにグループ化
+            var typeOrder = new List<Type>();
+            var grouped = new Dictionary<Type, List<Component>>();
+            foreach (var c in srcComps)
             {
-                // 既存コンポーネントを削除して上書き
-                var existing = dst.GetComponent(compType);
-                if (existing != null)
+                if (c == null) continue;
+                Type exactType = c.GetType();
+                if (!grouped.TryGetValue(exactType, out var list))
                 {
-                    Undo.DestroyObjectImmediate(existing);
+                    list = new List<Component>();
+                    grouped[exactType] = list;
+                    typeOrder.Add(exactType);
                 }
+                list.Add(c);
+            }
 
-                var dstComp = Undo.AddComponent(dst.gameObject, compType);
-                // SerializedObject 経由で全フィールドコピー
-                EditorUtility.CopySerialized(srcComp, dstComp);
-                EditorUtility.SetDirty(dst.gameObject);
-                count++;
+            for (int t = 0; t < typeOrder.Count; t++)
+            {
+                Type exactType = typeOrder[t];
+                count += CopyComponentGroup(src, dst, exactType, grouped[exactType], ref warningCount);
             }
         }
         return count;
     }
 
+    /// <summary>
+    /// 同一具象型のコンポーネント群を src から dst に安全にコピーする。
+    /// ・既存の同型コンポーネントは破棄せず再利用して上書き（Prefab インスタンス・RequireComponent 安全）
+    /// ・不足分のみ Undo.AddComponent で追加
+    /// ・余剰の既存コンポーネントは破棄可能な場合のみ Undo.DestroyObjectImmediate で削除
+    /// </summary>
+    private int CopyComponentGroup(
+        Transform src,
+        Transform dst,
+        Type compType,
+        List<Component> srcList,
+        ref int warningCount)
+    {
+        // dst 上の完全一致型の既存コンポーネントを収集
+        var existingAll = dst.GetComponents(compType);
+        var existingList = new List<Component>();
+        if (existingAll != null)
+        {
+            for (int i = 0; i < existingAll.Length; i++)
+            {
+                if (existingAll[i] != null && existingAll[i].GetType() == compType)
+                    existingList.Add(existingAll[i]);
+            }
+        }
+
+        int copied = 0;
+        for (int i = 0; i < srcList.Count; i++)
+        {
+            Component srcComp = srcList[i];
+            if (srcComp == null) continue;
+
+            try
+            {
+                Component dstComp;
+                if (i < existingList.Count)
+                {
+                    dstComp = existingList[i];
+                    Undo.RecordObject(dstComp, "Armature Transfer: " + compType.Name);
+                }
+                else
+                {
+                    dstComp = Undo.AddComponent(dst.gameObject, compType);
+                }
+
+                if (dstComp == null)
+                {
+                    warningCount++;
+                    _logLines.Add($"  {src.name}  [警告] {compType.Name} を追加できませんでした");
+                    continue;
+                }
+
+                EditorUtility.CopySerialized(srcComp, dstComp);
+                PrefabUtility.RecordPrefabInstancePropertyModifications(dstComp);
+                EditorUtility.SetDirty(dstComp);
+                EditorUtility.SetDirty(dst.gameObject);
+                copied++;
+            }
+            catch (Exception ex)
+            {
+                warningCount++;
+                _logLines.Add($"  {src.name}  [警告] {compType.Name} のコピーに失敗: {ex.Message}");
+            }
+        }
+
+        // コピー元より余剰の既存コンポーネントを削除（Prefab 元コンポーネントは破壊できないため保護）
+        for (int i = srcList.Count; i < existingList.Count; i++)
+        {
+            Component extra = existingList[i];
+            if (extra == null) continue;
+
+            bool canDestroy = !PrefabUtility.IsPartOfPrefabInstance(extra)
+                || PrefabUtility.IsAddedComponentOverride(extra);
+
+            if (canDestroy)
+            {
+                try
+                {
+                    Undo.DestroyObjectImmediate(extra);
+                }
+                catch (Exception ex)
+                {
+                    warningCount++;
+                    _logLines.Add($"  {dst.name}  [警告] 余剰コンポーネント {compType.Name} の削除に失敗: {ex.Message}");
+                }
+            }
+            else
+            {
+                warningCount++;
+                _logLines.Add($"  {dst.name}  [警告] Prefab インスタンス由来の余剰 {compType.Name} は削除できませんでした");
+            }
+        }
+
+        return copied;
+    }
+
     // ─────────────────────────────────────────────────────────
-    //  型名検索
+    //  型名検索（キャッシュ付き）
     // ─────────────────────────────────────────────────────────
 
     /// <summary>
-    /// 型名の短縮形（名前空間なし）でロード済みアセンブリを検索する。
+    /// 型名の短縮形（名前空間なし）でロード済みアセンブリから Component 派生型を検索しキャッシュする。
     /// </summary>
-    private static Type FindTypeByName(string typeName)
+    private static Type FindComponentTypeByName(string typeName)
     {
+        if (string.IsNullOrEmpty(typeName)) return null;
+        if (_componentTypeCache.TryGetValue(typeName, out Type cached))
+            return cached;
+
+        Type found = null;
         foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
         {
+            Type[] types;
             try
             {
-                foreach (var t in asm.GetTypes())
-                {
-                    if (t.Name == typeName) return t;
-                }
+                types = asm.GetTypes();
             }
-            catch (System.Reflection.ReflectionTypeLoadException)
+            catch (ReflectionTypeLoadException ex)
             {
-                // 一部のアセンブリで読み込めない型がある場合はスキップ
+                types = ex.Types;
+            }
+            catch
+            {
                 continue;
             }
+
+            if (types == null) continue;
+            for (int i = 0; i < types.Length; i++)
+            {
+                Type t = types[i];
+                if (t != null && t.Name == typeName && typeof(Component).IsAssignableFrom(t))
+                {
+                    found = t;
+                    break;
+                }
+            }
+            if (found != null) break;
         }
-        return null;
+
+        _componentTypeCache[typeName] = found;
+        return found;
     }
 
     // ─────────────────────────────────────────────────────────
     //  ユーティリティ
     // ─────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// 指定した Transform のワールドスケール（lossyScale）が targetWorldScale と
-    /// 一致するように localScale を逆算してセットする。
-    /// </summary>
-    private static void SetWorldScale(Transform t, Vector3 targetWorldScale)
-    {
-        if (t.parent != null)
-        {
-            Vector3 parentScale = t.parent.lossyScale;
-            t.localScale = new Vector3(
-                Mathf.Approximately(parentScale.x, 0f) ? 1f : targetWorldScale.x / parentScale.x,
-                Mathf.Approximately(parentScale.y, 0f) ? 1f : targetWorldScale.y / parentScale.y,
-                Mathf.Approximately(parentScale.z, 0f) ? 1f : targetWorldScale.z / parentScale.z
-            );
-        }
-        else
-        {
-            t.localScale = targetWorldScale;
-        }
-    }
+    private static bool IsValidFloat(float f) => !float.IsNaN(f) && !float.IsInfinity(f);
+
+    private static bool IsValidVector3(Vector3 v)
+        => IsValidFloat(v.x) && IsValidFloat(v.y) && IsValidFloat(v.z);
+
+    private static bool IsValidQuaternion(Quaternion q)
+        => IsValidFloat(q.x) && IsValidFloat(q.y) && IsValidFloat(q.z) && IsValidFloat(q.w);
 
     private void SetStatus(string msg, MessageType t)
     {

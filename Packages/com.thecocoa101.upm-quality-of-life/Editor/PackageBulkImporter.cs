@@ -39,45 +39,98 @@ namespace PackageManagerQOL
         }
 
         [Serializable]
+        private sealed class BulkFailedItem
+        {
+            public BulkImportItem Item;
+            public string DisplayName;
+            public string Reason;
+        }
+
+        [Serializable]
         private sealed class BulkImportState
         {
             public bool Active;
+            public bool WasCancelled;
             public int TotalCount;
             public int CompletedCount;
             public int FailedCount;
+            public bool HasInFlightImport;
+            public BulkImportItem CurrentItem;
             public string CurrentDisplayName;
+            public bool HasWaitingDownload;
+            public BulkImportItem WaitingDownloadItem;
             public string WaitingDownloadProductId;
             public string WaitingDownloadDisplayName;
             public double WaitingDownloadStartTime;
+            public double WaitingDownloadLastActiveTime;
+            public bool WaitingDownloadSeenActive;
             public List<BulkImportItem> Queue = new List<BulkImportItem>();
             public List<string> DoneNames = new List<string>();
-            public List<string> FailedNames = new List<string>();
+            public List<BulkFailedItem> FailedItems = new List<BulkFailedItem>();
         }
 
         private static BulkImportState s_State;
         private static BulkImportState s_LastFinishedState;
         private static bool s_UpdateHooked;
         private static bool s_ImportingNow;
-        private static double s_ImportStartTime;
+        private static double s_ImportIdleStartTime = -1.0;
         private static double s_NextStepTime;
         private static float s_LastDownloadProgress = -1f;
+        private static bool s_WaitingDownloadPaused;
 
         public static event Action StateChanged;
 
         static PackageBulkImporter()
         {
+            AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
             LoadState();
             if (IsRunning)
             {
-                // Domain Reload 後に残りのキューを自動再開する
-                s_State.CurrentDisplayName = string.Empty;
+                // Domain Reload 中に進行中だったインポートはスクリプトコンパイルに伴う完了として確定する
+                if (s_State.HasInFlightImport)
+                {
+                    if (!string.IsNullOrEmpty(s_State.CurrentDisplayName))
+                    {
+                        s_State.CompletedCount++;
+                        s_State.DoneNames.Add(s_State.CurrentDisplayName);
+                    }
+                    s_State.HasInFlightImport = false;
+                    s_State.CurrentItem = null;
+                    s_State.CurrentDisplayName = string.Empty;
+                }
+
+                double now = EditorApplication.timeSinceStartup;
+                if (s_State.WaitingDownloadStartTime > now) s_State.WaitingDownloadStartTime = now;
+                if (s_State.WaitingDownloadLastActiveTime > now || s_State.WaitingDownloadLastActiveTime <= 0)
+                {
+                    s_State.WaitingDownloadLastActiveTime = now;
+                }
+
                 SaveState();
-                s_NextStepTime = EditorApplication.timeSinceStartup + 0.5;
+                s_NextStepTime = now + 0.5;
                 HookUpdate();
             }
         }
 
+        private static void OnBeforeAssemblyReload()
+        {
+            AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
+            UnhookImportCallbacks();
+            UnhookUpdate();
+        }
+
         public static bool IsRunning => s_State != null && s_State.Active;
+
+        public static bool CanRetryFailed =>
+            !IsRunning
+            && s_LastFinishedState != null
+            && s_LastFinishedState.FailedItems != null
+            && s_LastFinishedState.FailedItems.Count > 0;
+
+        public static int LastFailedCount =>
+            s_LastFinishedState != null && s_LastFinishedState.FailedItems != null
+                ? s_LastFinishedState.FailedItems.Count
+                : 0;
 
         public static int PendingCount
         {
@@ -85,7 +138,10 @@ namespace PackageManagerQOL
             {
                 if (!IsRunning) return 0;
                 int count = s_State.Queue != null ? s_State.Queue.Count : 0;
-                if (s_ImportingNow || !string.IsNullOrEmpty(s_State.WaitingDownloadProductId)) count++;
+                if (s_ImportingNow || s_State.HasInFlightImport || (s_State.HasWaitingDownload && !string.IsNullOrEmpty(s_State.WaitingDownloadProductId)))
+                {
+                    count++;
+                }
                 return count;
             }
         }
@@ -110,10 +166,18 @@ namespace PackageManagerQOL
 
             if (isRunning)
             {
-                if (!string.IsNullOrEmpty(src.WaitingDownloadProductId))
+                if (src.HasWaitingDownload && !string.IsNullOrEmpty(src.WaitingDownloadProductId))
                 {
                     int pct = Mathf.Clamp(Mathf.RoundToInt(s_LastDownloadProgress * 100f), 0, 100);
-                    string detail = s_LastDownloadProgress >= 0f ? $"Downloading ({pct}%)" : "Downloading...";
+                    string detail;
+                    if (s_WaitingDownloadPaused)
+                    {
+                        detail = s_LastDownloadProgress >= 0f ? $"Download Paused ({pct}%)" : "Download Paused";
+                    }
+                    else
+                    {
+                        detail = s_LastDownloadProgress >= 0f ? $"Downloading ({pct}%)" : "Downloading...";
+                    }
                     items.Add(new BulkQueueSnapshotItem
                     {
                         DisplayName = src.WaitingDownloadDisplayName,
@@ -121,7 +185,7 @@ namespace PackageManagerQOL
                         Status = BulkItemStatus.Active
                     });
                 }
-                else if (!string.IsNullOrEmpty(src.CurrentDisplayName))
+                else if (src.HasInFlightImport && !string.IsNullOrEmpty(src.CurrentDisplayName))
                 {
                     items.Add(new BulkQueueSnapshotItem
                     {
@@ -159,14 +223,15 @@ namespace PackageManagerQOL
                 }
             }
 
-            if (src.FailedNames != null)
+            if (src.FailedItems != null)
             {
-                for (int i = 0; i < src.FailedNames.Count; i++)
+                for (int i = 0; i < src.FailedItems.Count; i++)
                 {
+                    var f = src.FailedItems[i];
                     items.Add(new BulkQueueSnapshotItem
                     {
-                        DisplayName = src.FailedNames[i],
-                        Detail = "Failed / Skipped",
+                        DisplayName = !string.IsNullOrEmpty(f.DisplayName) ? f.DisplayName : (f.Item != null ? f.Item.DisplayName : "Unknown"),
+                        Detail = !string.IsNullOrEmpty(f.Reason) ? f.Reason : "Failed / Skipped",
                         Status = BulkItemStatus.Failed
                     });
                 }
@@ -187,13 +252,14 @@ namespace PackageManagerQOL
             {
                 if (!IsRunning) return string.Empty;
 
-                int currentIndex = Mathf.Clamp(s_State.CompletedCount + s_State.FailedCount + (s_ImportingNow ? 0 : 1), 1, Mathf.Max(1, s_State.TotalCount));
+                int currentIndex = Mathf.Clamp(s_State.CompletedCount + s_State.FailedCount + 1, 1, Mathf.Max(1, s_State.TotalCount));
 
-                if (!string.IsNullOrEmpty(s_State.WaitingDownloadProductId))
+                if (s_State.HasWaitingDownload && !string.IsNullOrEmpty(s_State.WaitingDownloadProductId))
                 {
                     int pct = Mathf.Clamp(Mathf.RoundToInt(s_LastDownloadProgress * 100f), 0, 100);
                     string pctText = s_LastDownloadProgress >= 0f ? $" ({pct}%)" : string.Empty;
-                    return $"Downloading {currentIndex} / {s_State.TotalCount}{pctText}: {s_State.WaitingDownloadDisplayName}";
+                    string verb = s_WaitingDownloadPaused ? "Paused" : "Downloading";
+                    return $"{verb} {currentIndex} / {s_State.TotalCount}{pctText}: {s_State.WaitingDownloadDisplayName}";
                 }
 
                 string name = !string.IsNullOrEmpty(s_State.CurrentDisplayName)
@@ -225,24 +291,64 @@ namespace PackageManagerQOL
                 });
             }
 
-            if (items.Count == 0) return;
+            StartQueueInternal(items);
+        }
+
+        public static void RetryFailed()
+        {
+            if (!CanRetryFailed) return;
+
+            var retryItems = new List<BulkImportItem>();
+            var failed = s_LastFinishedState.FailedItems;
+            for (int i = 0; i < failed.Count; i++)
+            {
+                var item = failed[i].Item;
+                if (item == null) continue;
+                retryItems.Add(new BulkImportItem
+                {
+                    UniqueId = item.UniqueId,
+                    ProductId = item.ProductId,
+                    DisplayName = !string.IsNullOrEmpty(item.DisplayName) ? item.DisplayName : failed[i].DisplayName,
+                    LocalPath = item.LocalPath,
+                    AllowDownload = item.AllowDownload
+                });
+            }
+
+            StartQueueInternal(retryItems);
+        }
+
+        private static void StartQueueInternal(List<BulkImportItem> items)
+        {
+            if (items == null || items.Count == 0) return;
+            if (IsRunning) return;
 
             s_LastFinishedState = null;
             s_State = new BulkImportState
             {
                 Active = true,
+                WasCancelled = false,
                 TotalCount = items.Count,
                 CompletedCount = 0,
                 FailedCount = 0,
+                HasInFlightImport = false,
+                CurrentItem = null,
                 CurrentDisplayName = string.Empty,
+                HasWaitingDownload = false,
+                WaitingDownloadItem = null,
                 WaitingDownloadProductId = string.Empty,
                 WaitingDownloadDisplayName = string.Empty,
                 WaitingDownloadStartTime = 0,
-                Queue = items
+                WaitingDownloadLastActiveTime = 0,
+                WaitingDownloadSeenActive = false,
+                Queue = items,
+                DoneNames = new List<string>(),
+                FailedItems = new List<BulkFailedItem>()
             };
 
             s_ImportingNow = false;
+            s_ImportIdleStartTime = -1.0;
             s_LastDownloadProgress = -1f;
+            s_WaitingDownloadPaused = false;
             s_NextStepTime = EditorApplication.timeSinceStartup + 0.05;
             SaveState();
             HookUpdate();
@@ -254,7 +360,45 @@ namespace PackageManagerQOL
             UnhookImportCallbacks();
             UnhookUpdate();
             s_ImportingNow = false;
+            s_ImportIdleStartTime = -1.0;
             s_LastDownloadProgress = -1f;
+            s_WaitingDownloadPaused = false;
+
+            if (s_State != null)
+            {
+                s_State.Active = false;
+                s_State.WasCancelled = true;
+
+                if (s_State.HasWaitingDownload && !string.IsNullOrEmpty(s_State.WaitingDownloadDisplayName))
+                {
+                    RecordFailure(s_State, s_State.WaitingDownloadItem, s_State.WaitingDownloadDisplayName, "Cancelled");
+                }
+                s_State.HasWaitingDownload = false;
+                s_State.WaitingDownloadItem = null;
+                s_State.WaitingDownloadProductId = string.Empty;
+                s_State.WaitingDownloadDisplayName = string.Empty;
+
+                if (s_State.HasInFlightImport && !string.IsNullOrEmpty(s_State.CurrentDisplayName))
+                {
+                    RecordFailure(s_State, s_State.CurrentItem, s_State.CurrentDisplayName, "Cancelled");
+                }
+                s_State.HasInFlightImport = false;
+                s_State.CurrentItem = null;
+                s_State.CurrentDisplayName = string.Empty;
+
+                if (s_State.Queue != null)
+                {
+                    for (int i = 0; i < s_State.Queue.Count; i++)
+                    {
+                        var q = s_State.Queue[i];
+                        RecordFailure(s_State, q, q.DisplayName, "Cancelled");
+                    }
+                    s_State.Queue.Clear();
+                }
+
+                s_LastFinishedState = s_State;
+            }
+
             s_State = null;
             SessionState.EraseString(SessionStateKey);
             StateChanged?.Invoke();
@@ -296,6 +440,7 @@ namespace PackageManagerQOL
 
             if (EditorApplication.isCompiling || EditorApplication.isUpdating)
             {
+                s_ImportIdleStartTime = -1.0;
                 return;
             }
 
@@ -303,11 +448,29 @@ namespace PackageManagerQOL
 
             if (s_ImportingNow)
             {
-                // ImportPackage がコールバックを発火せず同期完了した場合のセーフティ解除
-                if (now - s_ImportStartTime > 2.0)
+                // ImportPackage がコールバックを発火せず同期完了した場合のセーフティ解除（アイドル時間のみで計測）
+                if (s_ImportIdleStartTime < 0.0)
+                {
+                    s_ImportIdleStartTime = now;
+                }
+                else if (now - s_ImportIdleStartTime > 3.0)
                 {
                     UnhookImportCallbacks();
                     s_ImportingNow = false;
+                    s_ImportIdleStartTime = -1.0;
+                    if (s_State != null && s_State.HasInFlightImport)
+                    {
+                        if (!string.IsNullOrEmpty(s_State.CurrentDisplayName))
+                        {
+                            s_State.CompletedCount++;
+                            s_State.DoneNames.Add(s_State.CurrentDisplayName);
+                        }
+                        s_State.HasInFlightImport = false;
+                        s_State.CurrentItem = null;
+                        s_State.CurrentDisplayName = string.Empty;
+                        SaveState();
+                        StateChanged?.Invoke();
+                    }
                     s_NextStepTime = now + 0.2;
                 }
                 return;
@@ -316,25 +479,38 @@ namespace PackageManagerQOL
             if (now < s_NextStepTime) return;
 
             // 1. ダウンロード待機中のパッケージを確認
-            if (!string.IsNullOrEmpty(s_State.WaitingDownloadProductId))
+            if (s_State.HasWaitingDownload && !string.IsNullOrEmpty(s_State.WaitingDownloadProductId))
             {
                 string pid = s_State.WaitingDownloadProductId;
                 string displayName = s_State.WaitingDownloadDisplayName;
+                BulkImportItem waitingItem = s_State.WaitingDownloadItem;
 
-                string downloadedPath = PackageManagerReflection.TryGetAssetStoreLocalPath(pid);
-                if (!string.IsNullOrEmpty(downloadedPath) && File.Exists(downloadedPath))
+                PackageManagerReflection.GetDownloadStatus(
+                    pid,
+                    out bool inProgress,
+                    out bool isPaused,
+                    out bool isPendingOrDecrypting,
+                    out float progress,
+                    out string errorMsg);
+
+                if (!string.IsNullOrEmpty(errorMsg))
                 {
-                    s_State.WaitingDownloadProductId = string.Empty;
-                    s_State.WaitingDownloadDisplayName = string.Empty;
-                    s_LastDownloadProgress = -1f;
-                    RunSilentImport(displayName, downloadedPath);
+                    ClearWaitingDownloadState();
+                    RecordFailure(s_State, waitingItem, displayName, "Download failed: " + errorMsg);
+                    Debug.LogWarning($"[PackageManagerQOL] Bulk import download failed for '{displayName}': {errorMsg}");
+                    SaveState();
+                    StateChanged?.Invoke();
+                    s_NextStepTime = now + 0.1;
                     return;
                 }
 
-                PackageManagerReflection.GetDownloadStatus(pid, out bool inProgress, out float progress, out string errorMsg);
-                if (inProgress)
+                if (inProgress || isPendingOrDecrypting)
                 {
-                    if (Mathf.Abs(progress - s_LastDownloadProgress) >= 0.02f)
+                    s_State.WaitingDownloadSeenActive = true;
+                    s_State.WaitingDownloadLastActiveTime = now;
+                    bool changed = s_WaitingDownloadPaused || Mathf.Abs(progress - s_LastDownloadProgress) >= 0.02f;
+                    s_WaitingDownloadPaused = false;
+                    if (changed)
                     {
                         s_LastDownloadProgress = progress;
                         StateChanged?.Invoke();
@@ -343,21 +519,65 @@ namespace PackageManagerQOL
                     return;
                 }
 
-                // ダウンロード開始直後の反映待ち猶予（3秒）を過ぎても進行していなければ失敗扱いで次へ
-                if (!string.IsNullOrEmpty(errorMsg) || (now - s_State.WaitingDownloadStartTime > 3.0))
+                if (isPaused)
                 {
-                    s_State.FailedCount++;
-                    s_State.FailedNames.Add(displayName);
-                    s_State.WaitingDownloadProductId = string.Empty;
-                    s_State.WaitingDownloadDisplayName = string.Empty;
-                    s_LastDownloadProgress = -1f;
+                    s_State.WaitingDownloadSeenActive = true;
+                    s_State.WaitingDownloadLastActiveTime = now;
+                    bool changed = !s_WaitingDownloadPaused || Mathf.Abs(progress - s_LastDownloadProgress) >= 0.02f;
+                    s_WaitingDownloadPaused = true;
+                    if (changed)
+                    {
+                        s_LastDownloadProgress = progress;
+                        StateChanged?.Invoke();
+                    }
+                    s_NextStepTime = now + 0.5;
+                    return;
+                }
+
+                // ダウンロード・復号が完了していればローカルの .unitypackage を確認してインポートへ進む
+                string downloadedPath = PackageManagerReflection.TryGetAssetStoreLocalPath(pid);
+                if (IsValidPackageFile(downloadedPath))
+                {
+                    ClearWaitingDownloadState();
+                    if (waitingItem == null)
+                    {
+                        waitingItem = new BulkImportItem
+                        {
+                            ProductId = pid,
+                            DisplayName = displayName,
+                            LocalPath = downloadedPath,
+                            AllowDownload = true
+                        };
+                    }
+                    else
+                    {
+                        waitingItem.LocalPath = downloadedPath;
+                    }
+                    RunSilentImport(waitingItem, downloadedPath);
+                    return;
+                }
+
+                // 開始直後は 12 秒、進行終了後のファイル反映待ちは 6 秒の猶予を設ける
+                double refTime = s_State.WaitingDownloadSeenActive
+                    ? s_State.WaitingDownloadLastActiveTime
+                    : s_State.WaitingDownloadStartTime;
+                double timeoutSec = s_State.WaitingDownloadSeenActive ? 6.0 : 12.0;
+
+                if (now - refTime > timeoutSec)
+                {
+                    string reason = s_State.WaitingDownloadSeenActive
+                        ? "Downloaded file not found on disk"
+                        : "Download timed out or aborted";
+                    ClearWaitingDownloadState();
+                    RecordFailure(s_State, waitingItem, displayName, reason);
+                    Debug.LogWarning($"[PackageManagerQOL] Bulk import skipped '{displayName}': {reason}.");
                     SaveState();
                     StateChanged?.Invoke();
                     s_NextStepTime = now + 0.1;
                 }
                 else
                 {
-                    s_NextStepTime = now + 0.3;
+                    s_NextStepTime = now + 0.35;
                 }
                 return;
             }
@@ -369,14 +589,15 @@ namespace PackageManagerQOL
                 s_State.Queue.RemoveAt(0);
 
                 string localPath = item.LocalPath;
-                if (string.IsNullOrEmpty(localPath) || !File.Exists(localPath))
+                if (!IsValidPackageFile(localPath))
                 {
                     localPath = PackageManagerReflection.TryGetAssetStoreLocalPath(item.ProductId);
                 }
 
-                if (!string.IsNullOrEmpty(localPath) && File.Exists(localPath))
+                if (IsValidPackageFile(localPath))
                 {
-                    RunSilentImport(item.DisplayName, localPath);
+                    item.LocalPath = localPath;
+                    RunSilentImport(item, localPath);
                     return;
                 }
 
@@ -385,19 +606,31 @@ namespace PackageManagerQOL
                     bool started = PackageManagerReflection.TryStartPackageDownload(item.UniqueId);
                     if (started)
                     {
+                        s_State.HasWaitingDownload = true;
+                        s_State.WaitingDownloadItem = item;
                         s_State.WaitingDownloadProductId = item.ProductId;
                         s_State.WaitingDownloadDisplayName = item.DisplayName;
                         s_State.WaitingDownloadStartTime = now;
+                        s_State.WaitingDownloadLastActiveTime = now;
+                        s_State.WaitingDownloadSeenActive = false;
+                        s_WaitingDownloadPaused = false;
                         s_LastDownloadProgress = 0f;
                         SaveState();
                         StateChanged?.Invoke();
                         s_NextStepTime = now + 0.4;
                         return;
                     }
+
+                    RecordFailure(s_State, item, item.DisplayName, "Could not start download");
+                    Debug.LogWarning($"[PackageManagerQOL] Could not start download for '{item.DisplayName}'.");
+                    SaveState();
+                    StateChanged?.Invoke();
+                    s_NextStepTime = now + 0.1;
+                    return;
                 }
 
-                s_State.FailedCount++;
-                s_State.FailedNames.Add(item.DisplayName);
+                RecordFailure(s_State, item, item.DisplayName, "Package file missing on disk");
+                Debug.LogWarning($"[PackageManagerQOL] Package file missing on disk for '{item.DisplayName}'.");
                 SaveState();
                 StateChanged?.Invoke();
                 s_NextStepTime = now + 0.1;
@@ -411,21 +644,69 @@ namespace PackageManagerQOL
             s_LastFinishedState.Active = false;
             FinishAndClear();
 
-            string summary = failed > 0
-                ? $"[PackageManagerQOL] Bulk silent import finished: {imported} imported, {failed} failed."
-                : $"[PackageManagerQOL] Bulk silent import finished: {imported} imported.";
-            Debug.Log(summary);
+            if (failed > 0)
+            {
+                Debug.LogWarning($"[PackageManagerQOL] Bulk silent import finished: {imported} imported, {failed} failed. Open Queue popover to inspect or retry failed items.");
+            }
+            else
+            {
+                Debug.Log($"[PackageManagerQOL] Bulk silent import finished: {imported} imported.");
+            }
         }
 
-        private static void RunSilentImport(string displayName, string localPath)
+        private static bool IsValidPackageFile(string path)
         {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                if (!File.Exists(path)) return false;
+                return new FileInfo(path).Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void ClearWaitingDownloadState()
+        {
+            if (s_State != null)
+            {
+                s_State.HasWaitingDownload = false;
+                s_State.WaitingDownloadItem = null;
+                s_State.WaitingDownloadProductId = string.Empty;
+                s_State.WaitingDownloadDisplayName = string.Empty;
+                s_State.WaitingDownloadSeenActive = false;
+            }
+            s_LastDownloadProgress = -1f;
+            s_WaitingDownloadPaused = false;
+        }
+
+        private static void RecordFailure(BulkImportState state, BulkImportItem item, string displayName, string reason)
+        {
+            if (state == null) return;
+            if (state.FailedItems == null) state.FailedItems = new List<BulkFailedItem>();
+            state.FailedCount++;
+            state.FailedItems.Add(new BulkFailedItem
+            {
+                Item = item,
+                DisplayName = !string.IsNullOrEmpty(displayName) ? displayName : (item != null ? item.DisplayName : "Unknown"),
+                Reason = !string.IsNullOrEmpty(reason) ? reason : "Failed"
+            });
+        }
+
+        private static void RunSilentImport(BulkImportItem item, string localPath)
+        {
+            string displayName = item != null ? item.DisplayName : Path.GetFileNameWithoutExtension(localPath);
+
             // Domain Reload が同期的に起きても二重インポートしないよう、実行前に状態を永続化する
-            s_State.CompletedCount++;
+            s_State.HasInFlightImport = true;
+            s_State.CurrentItem = item;
             s_State.CurrentDisplayName = displayName;
             SaveState();
 
             s_ImportingNow = true;
-            s_ImportStartTime = EditorApplication.timeSinceStartup;
+            s_ImportIdleStartTime = -1.0;
             HookImportCallbacks();
             StateChanged?.Invoke();
 
@@ -437,10 +718,12 @@ namespace PackageManagerQOL
             {
                 UnhookImportCallbacks();
                 s_ImportingNow = false;
+                s_ImportIdleStartTime = -1.0;
                 if (s_State != null)
                 {
-                    s_State.CompletedCount = Mathf.Max(0, s_State.CompletedCount - 1);
-                    s_State.FailedCount++;
+                    s_State.HasInFlightImport = false;
+                    RecordFailure(s_State, s_State.CurrentItem ?? item, displayName, "Import error: " + ex.Message);
+                    s_State.CurrentItem = null;
                     s_State.CurrentDisplayName = string.Empty;
                     SaveState();
                 }
@@ -469,12 +752,16 @@ namespace PackageManagerQOL
         {
             UnhookImportCallbacks();
             s_ImportingNow = false;
-            if (s_State != null)
+            s_ImportIdleStartTime = -1.0;
+            if (s_State != null && s_State.HasInFlightImport)
             {
+                s_State.HasInFlightImport = false;
+                s_State.CompletedCount++;
                 if (!string.IsNullOrEmpty(s_State.CurrentDisplayName))
                 {
                     s_State.DoneNames.Add(s_State.CurrentDisplayName);
                 }
+                s_State.CurrentItem = null;
                 s_State.CurrentDisplayName = string.Empty;
                 SaveState();
             }
@@ -486,16 +773,17 @@ namespace PackageManagerQOL
         {
             UnhookImportCallbacks();
             s_ImportingNow = false;
-            if (s_State != null)
+            s_ImportIdleStartTime = -1.0;
+            if (s_State != null && s_State.HasInFlightImport)
             {
-                s_State.CompletedCount = Mathf.Max(0, s_State.CompletedCount - 1);
-                s_State.FailedCount++;
-                if (!string.IsNullOrEmpty(s_State.CurrentDisplayName))
-                {
-                    s_State.FailedNames.Add(s_State.CurrentDisplayName);
-                }
+                string displayName = s_State.CurrentDisplayName;
+                string reason = !string.IsNullOrEmpty(errorMessage) ? "Import failed: " + errorMessage : "Import failed";
+                s_State.HasInFlightImport = false;
+                RecordFailure(s_State, s_State.CurrentItem, displayName, reason);
+                s_State.CurrentItem = null;
                 s_State.CurrentDisplayName = string.Empty;
                 SaveState();
+                Debug.LogWarning($"[PackageManagerQOL] Failed to import '{displayName}': {reason}");
             }
             s_NextStepTime = EditorApplication.timeSinceStartup + 0.3;
             StateChanged?.Invoke();
@@ -505,16 +793,16 @@ namespace PackageManagerQOL
         {
             UnhookImportCallbacks();
             s_ImportingNow = false;
-            if (s_State != null)
+            s_ImportIdleStartTime = -1.0;
+            if (s_State != null && s_State.HasInFlightImport)
             {
-                s_State.CompletedCount = Mathf.Max(0, s_State.CompletedCount - 1);
-                s_State.FailedCount++;
-                if (!string.IsNullOrEmpty(s_State.CurrentDisplayName))
-                {
-                    s_State.FailedNames.Add(s_State.CurrentDisplayName);
-                }
+                string displayName = s_State.CurrentDisplayName;
+                s_State.HasInFlightImport = false;
+                RecordFailure(s_State, s_State.CurrentItem, displayName, "Import cancelled");
+                s_State.CurrentItem = null;
                 s_State.CurrentDisplayName = string.Empty;
                 SaveState();
+                Debug.LogWarning($"[PackageManagerQOL] Import cancelled for '{displayName}'.");
             }
             s_NextStepTime = EditorApplication.timeSinceStartup + 0.3;
             StateChanged?.Invoke();
@@ -525,7 +813,9 @@ namespace PackageManagerQOL
             UnhookImportCallbacks();
             UnhookUpdate();
             s_ImportingNow = false;
+            s_ImportIdleStartTime = -1.0;
             s_LastDownloadProgress = -1f;
+            s_WaitingDownloadPaused = false;
             s_State = null;
             SessionState.EraseString(SessionStateKey);
             StateChanged?.Invoke();
@@ -555,11 +845,24 @@ namespace PackageManagerQOL
                 if (!string.IsNullOrEmpty(json))
                 {
                     s_State = JsonUtility.FromJson<BulkImportState>(json);
+                    if (s_State != null)
+                    {
+                        if (s_State.Queue == null) s_State.Queue = new List<BulkImportItem>();
+                        if (s_State.DoneNames == null) s_State.DoneNames = new List<string>();
+                        if (s_State.FailedItems == null) s_State.FailedItems = new List<BulkFailedItem>();
+
+                        if (!s_State.Active || (s_State.TotalCount <= 0 && s_State.Queue.Count == 0 && !s_State.HasInFlightImport && !s_State.HasWaitingDownload))
+                        {
+                            s_State = null;
+                            SessionState.EraseString(SessionStateKey);
+                        }
+                    }
                 }
             }
             catch
             {
                 s_State = null;
+                SessionState.EraseString(SessionStateKey);
             }
         }
     }

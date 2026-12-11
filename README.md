@@ -59,3 +59,9 @@ VRChatアバター改変やUnity作業を効率化するエディタ拡張ツー
 ### 共通ライブラリ
 - **Hair Mesh Core**（`com.thecocoa101.hair-mesh-core` / [README](Packages/com.thecocoa101.hair-mesh-core/README.md)）
   - `Hair Mesh Color Changer` / `Hair Mesh Deleter` が共通で使用するコアライブラリです（いずれかを導入すると自動でインストールされます）。
+
+---
+
+## ライセンス
+
+本リポジトリに含まれる各パッケージは **MIT License** の下で公開されています（各パッケージ内の `LICENSE.md` を参照してください）。

@@ -6,6 +6,7 @@ using System.Linq;
 using Unity.Collections;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
 /// <summary>
@@ -75,10 +76,21 @@ public class HairMeshContext
 
     public HairLinkMode CurrentLinkMode { get; private set; } = HairLinkMode.Spatial3D;
     public bool SplitBySubMesh { get; private set; } = true;
+    public string LastError { get; private set; } = "";
+    public bool HasNonTriangleSubMeshes { get; private set; }
 
     private Matrix4x4 _lastTransformMatrix;
+    private int _lastPoseSignature;
 
-    public bool IsValid => SourceMesh != null && TargetRenderer != null && VertexCount > 0 && Triangles.Length > 0;
+    public bool IsValid =>
+        SourceMesh != null &&
+        TargetGameObject != null &&
+        TargetRenderer != null &&
+        (SMR != null || MF != null) &&
+        VertexCount > 0 &&
+        LocalVertices != null && LocalVertices.Length == VertexCount &&
+        WorldVertices != null && WorldVertices.Length == VertexCount &&
+        Triangles != null && Triangles.Length > 0;
 
     public static HairMeshContext Create(UnityEngine.Object rendererOrFilterOrGo, Mesh explicitSourceMesh = null)
     {
@@ -143,9 +155,35 @@ public class HairMeshContext
 
     private void LoadMeshData()
     {
+        LastError = "";
+        HasNonTriangleSubMeshes = false;
+        Triangles = Array.Empty<HairTriangle>();
+        TriangleToIsland = Array.Empty<int>();
+        Islands.Clear();
+
+        if (SourceMesh == null)
+        {
+            VertexCount = 0;
+            SubMeshCount = 0;
+            LastError = "ソースメッシュが設定されていません。";
+            return;
+        }
+
         VertexCount = SourceMesh.vertexCount;
         SubMeshCount = Mathf.Max(1, SourceMesh.subMeshCount);
         LocalVertices = SourceMesh.vertices;
+        if (LocalVertices == null || LocalVertices.Length != VertexCount || VertexCount == 0)
+        {
+            VertexCount = 0;
+            LocalVertices = Array.Empty<Vector3>();
+            LocalNormals = Array.Empty<Vector3>();
+            UVs = Array.Empty<Vector2>();
+            LastError = !SourceMesh.isReadable
+                ? $"メッシュ「{SourceMesh.name}」の頂点データを読み取れません。モデルのインポート設定で Read/Write Enabled を有効にしてください。"
+                : $"メッシュ「{SourceMesh.name}」に有効な頂点データがありません。";
+            return;
+        }
+
         LocalNormals = SourceMesh.normals;
         if (LocalNormals == null || LocalNormals.Length != VertexCount)
         {
@@ -164,10 +202,22 @@ public class HairMeshContext
             UVs = new Vector2[VertexCount];
         }
 
-        var triList = new List<HairTriangle>(SourceMesh.triangles.Length / 3);
+        int estimatedTris = 0;
+        for (int s = 0; s < SubMeshCount; s++)
+        {
+            if (SourceMesh.GetTopology(s) == MeshTopology.Triangles)
+                estimatedTris += (int)(SourceMesh.GetIndexCount(s) / 3);
+            else
+                HasNonTriangleSubMeshes = true;
+        }
+
+        var triList = new List<HairTriangle>(Mathf.Max(0, estimatedTris));
         int globalIdx = 0;
         for (int s = 0; s < SubMeshCount; s++)
         {
+            if (SourceMesh.GetTopology(s) != MeshTopology.Triangles)
+                continue;
+
             int[] tris = SourceMesh.GetTriangles(s);
             for (int i = 0; i + 2 < tris.Length; i += 3)
             {
@@ -190,6 +240,10 @@ public class HairMeshContext
 
         Triangles = triList.ToArray();
         TriangleToIsland = new int[Triangles.Length];
+        if (Triangles.Length == 0)
+        {
+            LastError = $"メッシュ「{SourceMesh.name}」に有効な三角形ポリゴンが見つかりませんでした。";
+        }
     }
 
     /// <summary>
@@ -197,7 +251,9 @@ public class HairMeshContext
     /// </summary>
     public void UpdateWorldGeometry()
     {
-        if (SourceMesh == null || TargetGameObject == null) return;
+        if (SourceMesh == null || TargetGameObject == null || VertexCount <= 0 ||
+            LocalVertices == null || LocalVertices.Length != VertexCount)
+            return;
 
         if (WorldVertices == null || WorldVertices.Length != VertexCount)
             WorldVertices = new Vector3[VertexCount];
@@ -211,7 +267,7 @@ public class HairMeshContext
             Mesh currentAssigned = SMR.sharedMesh;
             bool needTempSwap = (currentAssigned != SourceMesh && (currentAssigned == null || currentAssigned.vertexCount != VertexCount));
 
-            var baked = new Mesh();
+            var baked = new Mesh { hideFlags = HideFlags.HideAndDontSave };
             try
             {
                 if (needTempSwap) SMR.sharedMesh = SourceMesh;
@@ -232,15 +288,9 @@ public class HairMeshContext
                         for (int i = 0; i < VertexCount; i++)
                         {
                             WorldVertices[i] = rigidToWorld.MultiplyPoint3x4(bVerts[i]);
-                            if (hasBNorms)
-                            {
-                                Vector3 wn = rot * bNorms[i];
-                                WorldNormals[i] = wn.sqrMagnitude > 1e-20f ? wn.normalized : Vector3.up;
-                            }
-                            else
-                            {
-                                WorldNormals[i] = rot * LocalNormals[i];
-                            }
+                            Vector3 srcNorm = hasBNorms ? bNorms[i] : LocalNormals[i];
+                            Vector3 wn = rot * srcNorm;
+                            WorldNormals[i] = wn.sqrMagnitude > 1e-20f ? wn.normalized : Vector3.up;
                         }
                     }
                     else
@@ -251,26 +301,36 @@ public class HairMeshContext
                 else
                 {
                     // ボーンなし（BlendShapeのみ、または静的SMR）
-                    SMR.BakeMesh(baked, true);
-                    Matrix4x4 trs = Matrix4x4.TRS(SMR.transform.position, SMR.transform.rotation, Vector3.one);
+                    // useScale: false でローカル空間のBlendShape変形を取得し、localToWorldMatrix で非一様・負・せん断スケールも正確に反映
+                    SMR.BakeMesh(baked, false);
+                    Matrix4x4 l2w = SMR.transform.localToWorldMatrix;
+                    bool invertible = Mathf.Abs(l2w.determinant) > 1e-12f;
+                    Matrix4x4 normalMat = invertible ? l2w.inverse.transpose : Matrix4x4.identity;
+                    Quaternion fallbackRot = SMR.transform.rotation;
+
                     var bVerts = baked.vertices;
+                    var bNorms = baked.normals;
+                    bool hasBNorms = bNorms != null && bNorms.Length == VertexCount;
+
                     if (bVerts != null && bVerts.Length == VertexCount)
                     {
                         for (int i = 0; i < VertexCount; i++)
                         {
-                            WorldVertices[i] = trs.MultiplyPoint3x4(bVerts[i]);
-                            WorldNormals[i] = SMR.transform.rotation * LocalNormals[i];
+                            WorldVertices[i] = l2w.MultiplyPoint3x4(bVerts[i]);
+                            Vector3 srcNorm = hasBNorms ? bNorms[i] : LocalNormals[i];
+                            Vector3 wn = invertible ? normalMat.MultiplyVector(srcNorm) : (fallbackRot * srcNorm);
+                            WorldNormals[i] = wn.sqrMagnitude > 1e-20f ? wn.normalized : Vector3.up;
                         }
                     }
                     else
                     {
-                        TransformWithMatrix(SMR.transform.localToWorldMatrix);
+                        TransformWithMatrix(l2w);
                     }
                 }
             }
             finally
             {
-                if (needTempSwap) SMR.sharedMesh = currentAssigned;
+                if (needTempSwap && SMR != null) SMR.sharedMesh = currentAssigned;
                 UnityEngine.Object.DestroyImmediate(baked);
             }
         }
@@ -280,6 +340,7 @@ public class HairMeshContext
         }
 
         _lastTransformMatrix = TargetGameObject.transform.localToWorldMatrix;
+        _lastPoseSignature = ComputePoseSignature();
 
         // 各三角形のワールドAABBを更新
         for (int i = 0; i < Triangles.Length; i++)
@@ -302,19 +363,64 @@ public class HairMeshContext
     public void CheckAndUpdateTransformIfChanged()
     {
         if (TargetGameObject == null) return;
-        if (TargetGameObject.transform.localToWorldMatrix != _lastTransformMatrix)
+        Matrix4x4 l2w = TargetGameObject.transform.localToWorldMatrix;
+        int poseSig = ComputePoseSignature();
+        if (l2w != _lastTransformMatrix || poseSig != _lastPoseSignature)
         {
             UpdateWorldGeometry();
         }
     }
 
+    private int ComputePoseSignature()
+    {
+        if (SMR == null || SourceMesh == null) return 0;
+
+        unchecked
+        {
+            int hash = 17;
+            Mesh activeMesh = SMR.sharedMesh;
+            int bsCount = activeMesh != null
+                ? Mathf.Min(SourceMesh.blendShapeCount, activeMesh.blendShapeCount)
+                : 0;
+            for (int i = 0; i < bsCount; i++)
+            {
+                hash = hash * 31 + SMR.GetBlendShapeWeight(i).GetHashCode();
+            }
+
+            Transform rootBone = SMR.rootBone;
+            if (rootBone != null)
+            {
+                hash = hash * 31 + rootBone.position.GetHashCode();
+                hash = hash * 31 + rootBone.rotation.GetHashCode();
+                hash = hash * 31 + rootBone.lossyScale.GetHashCode();
+            }
+
+            Transform[] bones = SMR.bones;
+            if (bones != null)
+            {
+                for (int i = 0; i < bones.Length; i++)
+                {
+                    Transform b = bones[i];
+                    if (b == null) continue;
+                    hash = hash * 31 + b.position.GetHashCode();
+                    hash = hash * 31 + b.rotation.GetHashCode();
+                    hash = hash * 31 + b.lossyScale.GetHashCode();
+                }
+            }
+            return hash;
+        }
+    }
+
     private void TransformWithMatrix(Matrix4x4 l2w)
     {
-        Matrix4x4 normalMat = l2w.inverse.transpose;
+        bool invertible = Mathf.Abs(l2w.determinant) > 1e-12f;
+        Matrix4x4 normalMat = invertible ? l2w.inverse.transpose : Matrix4x4.identity;
+        Quaternion fallbackRot = TargetGameObject != null ? TargetGameObject.transform.rotation : Quaternion.identity;
+
         for (int i = 0; i < VertexCount; i++)
         {
             WorldVertices[i] = l2w.MultiplyPoint3x4(LocalVertices[i]);
-            Vector3 wn = normalMat.MultiplyVector(LocalNormals[i]);
+            Vector3 wn = invertible ? normalMat.MultiplyVector(LocalNormals[i]) : (fallbackRot * LocalNormals[i]);
             WorldNormals[i] = wn.sqrMagnitude > 1e-20f ? wn.normalized : Vector3.up;
         }
     }
@@ -355,6 +461,12 @@ public class HairMeshContext
                 var tri = Triangles[t];
                 TriangleToIsland[t] = t;
 
+                Vector3 lp0 = LocalVertices[tri.V0];
+                Vector3 lp1 = LocalVertices[tri.V1];
+                Vector3 lp2 = LocalVertices[tri.V2];
+                Vector3 locMin = Vector3.Min(lp0, Vector3.Min(lp1, lp2));
+                Vector3 locMax = Vector3.Max(lp0, Vector3.Max(lp1, lp2));
+
                 Vector2 uv0 = UVs[tri.V0];
                 Vector2 uv1 = UVs[tri.V1];
                 Vector2 uv2 = UVs[tri.V2];
@@ -367,6 +479,7 @@ public class HairMeshContext
                     PrimarySubMesh = tri.SubMeshIndex,
                     GlobalTriangles = new[] { t },
                     UniqueVertices = new[] { tri.V0, tri.V1, tri.V2 }.Distinct().ToArray(),
+                    LocalBounds = new Bounds((locMin + locMax) * 0.5f, locMax - locMin),
                     WorldBounds = tri.WorldAABB,
                     UVBounds = Rect.MinMaxRect(uvMin.x, uvMin.y, uvMax.x, uvMax.y)
                 };
@@ -386,15 +499,32 @@ public class HairMeshContext
         else if (linkMode == HairLinkMode.Spatial3D)
         {
             // 3D空間座標がほぼ同一の頂点を同一IDに溶接（UVシームやハードエッジで割れた頂点を繋ぐ）
-            Bounds meshBounds = SourceMesh.bounds;
-            float maxExtent = Mathf.Max(meshBounds.size.x, Mathf.Max(meshBounds.size.y, meshBounds.size.z));
-            float eps = Mathf.Max(1e-5f, maxExtent * 1e-4f);
+            Vector3 vMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 vMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+            bool anyFinite = false;
+            for (int v = 0; v < VertexCount; v++)
+            {
+                Vector3 p = LocalVertices[v];
+                if (!IsFinite(p)) continue;
+                vMin = Vector3.Min(vMin, p);
+                vMax = Vector3.Max(vMax, p);
+                anyFinite = true;
+            }
+
+            Vector3 extentVec = anyFinite ? (vMax - vMin) : SourceMesh.bounds.size;
+            float maxExtent = Mathf.Max(extentVec.x, Mathf.Max(extentVec.y, extentVec.z));
+            float eps = Mathf.Clamp(maxExtent * 1e-4f, 1e-5f, 5e-4f);
             double invEps = 1.0 / eps;
 
             var spatialMap = new Dictionary<(long, long, long), int>(VertexCount);
             for (int v = 0; v < VertexCount; v++)
             {
                 Vector3 p = LocalVertices[v];
+                if (!IsFinite(p))
+                {
+                    vertexClusterId[v] = v;
+                    continue;
+                }
                 long qx = (long)Math.Round(p.x * invEps);
                 long qy = (long)Math.Round(p.y * invEps);
                 long qz = (long)Math.Round(p.z * invEps);
@@ -415,6 +545,11 @@ public class HairMeshContext
             for (int v = 0; v < VertexCount; v++)
             {
                 Vector2 uv = UVs[v];
+                if (!IsFinite(uv))
+                {
+                    vertexClusterId[v] = v;
+                    continue;
+                }
                 long qu = (long)Math.Round(uv.x * invUvEps);
                 long qv = (long)Math.Round(uv.y * invUvEps);
                 var key = (qu, qv);
@@ -602,7 +737,7 @@ public class HairMeshContext
             var isl = Islands[i];
             if (ignoredIslands != null && ignoredIslands.Contains(isl.IslandId))
                 continue;
-            if (subMeshFilter >= 0 && isl.PrimarySubMesh != subMeshFilter)
+            if (subMeshFilter >= 0 && SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter)
                 continue;
 
             if (!isl.WorldBounds.IntersectRay(worldRay, out float boundsDist))
@@ -645,31 +780,15 @@ public class HairMeshContext
         hitIslandId = -1;
         if (!IsValid || Islands.Count == 0) return false;
 
-        // まず UV が直接内部に入る三角形を探す
+        // まず UV が直接内部に入る三角形を探す（任意のUVタイル・境界跨ぎに対応）
         float bestEdgeDistSq = float.MaxValue;
         int closestIsland = -1;
 
         for (int i = 0; i < Islands.Count; i++)
         {
             var isl = Islands[i];
-            if (subMeshFilter >= 0 && isl.PrimarySubMesh != subMeshFilter)
+            if (subMeshFilter >= 0 && SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter)
                 continue;
-
-            // UVラップアラウンドを考慮しつつバウンディングチェック
-            Rect expanded = Rect.MinMaxRect(
-                isl.UVBounds.xMin - 0.02f, isl.UVBounds.yMin - 0.02f,
-                isl.UVBounds.xMax + 0.02f, isl.UVBounds.yMax + 0.02f);
-
-            Vector2 testUv = uv;
-            if (!expanded.Contains(testUv))
-            {
-                // タイルオフセット対応
-                Vector2 center = isl.UVBounds.center;
-                Vector2 tileOffset = new Vector2(Mathf.Floor(center.x), Mathf.Floor(center.y));
-                testUv = uv + tileOffset;
-                if (!expanded.Contains(testUv))
-                    continue;
-            }
 
             int[] tris = isl.GlobalTriangles;
             for (int ti = 0; ti < tris.Length; ti++)
@@ -682,19 +801,31 @@ public class HairMeshContext
                 Vector2 b = UVs[tri.V1];
                 Vector2 c = UVs[tri.V2];
 
-                if (PointInTriangle2D(testUv, a, b, c))
+                HairTextureUVViewer.GetTriangleUVTileRange(a, b, c, out int minTx, out int maxTx, out int minTy, out int maxTy);
+                for (int ty = minTy; ty <= maxTy; ty++)
                 {
-                    hitIslandId = isl.IslandId;
-                    return true;
-                }
+                    for (int tx = minTx; tx <= maxTx; tx++)
+                    {
+                        Vector2 shift = new Vector2(tx, ty);
+                        Vector2 ta = a - shift;
+                        Vector2 tb = b - shift;
+                        Vector2 tc = c - shift;
 
-                // わずかに外れた場合の最近傍フォールバック（細い毛束のUV用）
-                Vector2 centroid = (a + b + c) * (1f / 3f);
-                float dSq = (testUv - centroid).sqrMagnitude;
-                if (dSq < bestEdgeDistSq && dSq < 0.0004f) // 半径0.02以内
-                {
-                    bestEdgeDistSq = dSq;
-                    closestIsland = isl.IslandId;
+                        if (PointInTriangle2D(uv, ta, tb, tc))
+                        {
+                            hitIslandId = isl.IslandId;
+                            return true;
+                        }
+
+                        // わずかに外れた場合の最近傍フォールバック（細い毛束のUV用）
+                        Vector2 centroid = (ta + tb + tc) * (1f / 3f);
+                        float dSq = (uv - centroid).sqrMagnitude;
+                        if (dSq < bestEdgeDistSq && dSq < 0.0004f) // 半径0.02以内
+                        {
+                            bestEdgeDistSq = dSq;
+                            closestIsland = isl.IslandId;
+                        }
+                    }
                 }
             }
         }
@@ -722,12 +853,14 @@ public class HairMeshContext
         {
             if (islId < 0 || islId >= Islands.Count) continue;
             var isl = Islands[islId];
-            if (subMeshFilter >= 0 && isl.PrimarySubMesh != subMeshFilter) continue;
+            if (subMeshFilter >= 0 && SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
 
             foreach (int tIdx in isl.GlobalTriangles)
             {
                 var tri = Triangles[tIdx];
+                if (subMeshFilter >= 0 && tri.SubMeshIndex != subMeshFilter) continue;
                 Vector2 c = (UVs[tri.V0] + UVs[tri.V1] + UVs[tri.V2]) * (1f / 3f);
+                if (!IsFinite(c)) continue;
                 int gx = Mathf.Clamp((int)(Mathf.Repeat(c.x, 1f) * GRID_RES), 0, GRID_RES - 1);
                 int gy = Mathf.Clamp((int)(Mathf.Repeat(c.y, 1f) * GRID_RES), 0, GRID_RES - 1);
                 selectedCells[gy * GRID_RES + gx] = true;
@@ -739,13 +872,15 @@ public class HairMeshContext
         {
             if (selectedIslands.Contains(i)) continue;
             var isl = Islands[i];
-            if (subMeshFilter >= 0 && isl.PrimarySubMesh != subMeshFilter) continue;
+            if (subMeshFilter >= 0 && SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
 
             bool overlaps = false;
             foreach (int tIdx in isl.GlobalTriangles)
             {
                 var tri = Triangles[tIdx];
+                if (subMeshFilter >= 0 && tri.SubMeshIndex != subMeshFilter) continue;
                 Vector2 c = (UVs[tri.V0] + UVs[tri.V1] + UVs[tri.V2]) * (1f / 3f);
+                if (!IsFinite(c)) continue;
                 int gx = Mathf.Clamp((int)(Mathf.Repeat(c.x, 1f) * GRID_RES), 0, GRID_RES - 1);
                 int gy = Mathf.Clamp((int)(Mathf.Repeat(c.y, 1f) * GRID_RES), 0, GRID_RES - 1);
                 if (selectedCells[gy * GRID_RES + gx])
@@ -758,6 +893,19 @@ public class HairMeshContext
         }
 
         return overlapIslandCount;
+    }
+
+    private static bool IsFinite(Vector3 v)
+    {
+        return !float.IsNaN(v.x) && !float.IsInfinity(v.x) &&
+               !float.IsNaN(v.y) && !float.IsInfinity(v.y) &&
+               !float.IsNaN(v.z) && !float.IsInfinity(v.z);
+    }
+
+    private static bool IsFinite(Vector2 v)
+    {
+        return !float.IsNaN(v.x) && !float.IsInfinity(v.x) &&
+               !float.IsNaN(v.y) && !float.IsInfinity(v.y);
     }
 
     private static bool RayIntersectsTriangle(
@@ -820,14 +968,39 @@ public class HairMeshContext
 /// </summary>
 public static class HairSceneOverlayRenderer
 {
+    public static readonly Rect SceneHUDRect = new Rect(12f, 12f, 320f, 76f);
+
     private static Material _overlayMaterialZTest;
     private static Material _overlayMaterialAlways;
+    private static bool _reloadHookRegistered;
+
+    public static void CleanupMaterials()
+    {
+        if (_overlayMaterialZTest != null)
+        {
+            UnityEngine.Object.DestroyImmediate(_overlayMaterialZTest);
+            _overlayMaterialZTest = null;
+        }
+        if (_overlayMaterialAlways != null)
+        {
+            UnityEngine.Object.DestroyImmediate(_overlayMaterialAlways);
+            _overlayMaterialAlways = null;
+        }
+    }
 
     private static void EnsureMaterials()
     {
+        if (!_reloadHookRegistered)
+        {
+            _reloadHookRegistered = true;
+            AssemblyReloadEvents.beforeAssemblyReload -= CleanupMaterials;
+            AssemblyReloadEvents.beforeAssemblyReload += CleanupMaterials;
+        }
+
         if (_overlayMaterialZTest == null)
         {
             Shader shader = Shader.Find("Hidden/Internal-Colored");
+            if (shader == null) return;
             _overlayMaterialZTest = new Material(shader)
             {
                 hideFlags = HideFlags.HideAndDontSave
@@ -842,6 +1015,7 @@ public static class HairSceneOverlayRenderer
         if (_overlayMaterialAlways == null)
         {
             Shader shader = Shader.Find("Hidden/Internal-Colored");
+            if (shader == null) return;
             _overlayMaterialAlways = new Material(shader)
             {
                 hideFlags = HideFlags.HideAndDontSave
@@ -875,6 +1049,7 @@ public static class HairSceneOverlayRenderer
         if (Event.current.type != EventType.Repaint) return;
 
         EnsureMaterials();
+        if (_overlayMaterialZTest == null || _overlayMaterialAlways == null) return;
         ctx.CheckAndUpdateTransformIfChanged();
 
         var wVerts = ctx.WorldVertices;
@@ -996,7 +1171,7 @@ public static class HairSceneOverlayRenderer
         Action onExitEditMode)
     {
         Handles.BeginGUI();
-        var rect = new Rect(12f, 12f, 320f, 76f);
+        var rect = SceneHUDRect;
         EditorGUI.DrawRect(rect, new Color(0.12f, 0.12f, 0.12f, 0.88f));
         EditorGUI.DrawRect(new Rect(rect.x, rect.y, 4f, rect.height), new Color(0.25f, 0.75f, 1f, 1f));
 
@@ -1068,10 +1243,22 @@ public class HairTextureUVViewer
         foreach (int id in selectedIslands)
         {
             if (id < 0 || id >= ctx.Islands.Count) continue;
-            Rect r = ctx.Islands[id].UVBounds;
-            min = Vector2.Min(min, r.min);
-            max = Vector2.Max(max, r.max);
-            any = true;
+            var isl = ctx.Islands[id];
+            int[] gTris = isl.GlobalTriangles;
+            for (int ti = 0; ti < gTris.Length; ti++)
+            {
+                var t = ctx.Triangles[gTris[ti]];
+                Vector2 a = ctx.UVs[t.V0];
+                Vector2 b = ctx.UVs[t.V1];
+                Vector2 c = ctx.UVs[t.V2];
+                Vector2 shift = GetTriangleTileShift(a, b, c);
+                Vector2 wa = a - shift;
+                Vector2 wb = b - shift;
+                Vector2 wc = c - shift;
+                min = Vector2.Min(min, Vector2.Min(wa, Vector2.Min(wb, wc)));
+                max = Vector2.Max(max, Vector2.Max(wa, Vector2.Max(wb, wc)));
+                any = true;
+            }
         }
 
         if (!any)
@@ -1080,9 +1267,12 @@ public class HairTextureUVViewer
             return;
         }
 
+        min.x = Mathf.Clamp01(min.x);
+        min.y = Mathf.Clamp01(min.y);
+        max.x = Mathf.Clamp01(max.x);
+        max.y = Mathf.Clamp01(max.y);
+
         Vector2 center = (min + max) * 0.5f;
-        center.x = Mathf.Repeat(center.x, 1f);
-        center.y = Mathf.Repeat(center.y, 1f);
 
         float extent = Mathf.Max(max.x - min.x, max.y - min.y);
         Zoom = Mathf.Clamp(0.75f / Mathf.Max(0.05f, extent), 1f, 8f);
@@ -1113,34 +1303,71 @@ public class HairTextureUVViewer
         // 背景枠
         EditorGUI.DrawRect(canvasRect, new Color(0.14f, 0.14f, 0.14f, 1f));
 
-        // キャンバス内の正方形テクスチャ表示領域を算出
-        float size = Mathf.Min(canvasRect.width - 4f, canvasRect.height - 4f);
+        // キャンバス内のテクスチャ表示領域をアスペクト比維持で算出
+        float availW = Mathf.Max(1f, canvasRect.width - 4f);
+        float availH = Mathf.Max(1f, canvasRect.height - 4f);
+        float texAspect = (displayTexture != null && displayTexture.width > 0 && displayTexture.height > 0)
+            ? (float)displayTexture.width / displayTexture.height
+            : 1f;
+        float baseW, baseH;
+        if (availW / availH >= texAspect)
+        {
+            baseH = availH;
+            baseW = baseH * texAspect;
+        }
+        else
+        {
+            baseW = availW;
+            baseH = baseW / Mathf.Max(0.01f, texAspect);
+        }
+
         Rect baseTexRect = new Rect(
-            canvasRect.x + (canvasRect.width - size) * 0.5f,
-            canvasRect.y + (canvasRect.height - size) * 0.5f,
-            size,
-            size);
+            canvasRect.x + (canvasRect.width - baseW) * 0.5f,
+            canvasRect.y + (canvasRect.height - baseH) * 0.5f,
+            baseW,
+            baseH);
 
         // ズーム＆パン適用後のテクスチャ矩形（canvasRect ローカル座標系）
-        float zoomedSize = size * Zoom;
+        float zoomedW = baseW * Zoom;
+        float zoomedH = baseH * Zoom;
         Vector2 localBaseCenter = new Vector2(
-            (baseTexRect.center.x - canvasRect.x) + Pan.x * size,
-            (baseTexRect.center.y - canvasRect.y) + Pan.y * size);
+            (baseTexRect.center.x - canvasRect.x) + Pan.x * baseW,
+            (baseTexRect.center.y - canvasRect.y) + Pan.y * baseH);
 
         Rect localTexRect = new Rect(
-            localBaseCenter.x - zoomedSize * 0.5f,
-            localBaseCenter.y - zoomedSize * 0.5f,
-            zoomedSize,
-            zoomedSize);
+            localBaseCenter.x - zoomedW * 0.5f,
+            localBaseCenter.y - zoomedH * 0.5f,
+            zoomedW,
+            zoomedH);
 
-        // マウスインタラクション処理（ズーム / パン / UVクリック選択）
-        if (canvasRect.Contains(e.mousePosition))
+        Vector2 localMouse = e.mousePosition - canvasRect.position;
+        float u = (localMouse.x - localTexRect.x) / Mathf.Max(1f, localTexRect.width);
+        float v = 1f - ((localMouse.y - localTexRect.y) / Mathf.Max(1f, localTexRect.height));
+        Vector2 mouseUV = new Vector2(u, v);
+
+        // キャンバス外でマウスボタンが離された・フォーカスが外れた場合でも確実にドラッグ状態を解除
+        if ((e.type == EventType.MouseUp || e.type == EventType.Ignore) && (_isPanning || _isDraggingSelection))
         {
-            Vector2 localMouse = e.mousePosition - canvasRect.position;
-            float u = (localMouse.x - localTexRect.x) / Mathf.Max(1f, localTexRect.width);
-            float v = 1f - ((localMouse.y - localTexRect.y) / Mathf.Max(1f, localTexRect.height));
-            Vector2 mouseUV = new Vector2(u, v);
-
+            _isPanning = false;
+            _isDraggingSelection = false;
+            if (e.type == EventType.MouseUp) e.Use();
+        }
+        else if (e.type == EventType.MouseDrag && _isPanning)
+        {
+            Pan += new Vector2(e.delta.x / Mathf.Max(1f, baseW), e.delta.y / Mathf.Max(1f, baseH));
+            e.Use();
+            onRepaintRequest?.Invoke();
+        }
+        else if (e.type == EventType.MouseDrag && _isDraggingSelection && e.button == 0 && ctx != null && ctx.IsValid)
+        {
+            if (ctx.PickIslandAtUV(mouseUV, subMeshFilter, out int hitIsl))
+            {
+                onUvIslandClickedOrDragged?.Invoke(hitIsl, _dragAddMode);
+                e.Use();
+            }
+        }
+        else if (canvasRect.Contains(e.mousePosition))
+        {
             if (e.type == EventType.ScrollWheel)
             {
                 float oldZoom = Zoom;
@@ -1148,7 +1375,9 @@ public class HairTextureUVViewer
                 Zoom = Mathf.Clamp(Zoom * zoomFactor, 0.8f, 10f);
 
                 // カーソル位置を中心にズーム
-                Vector2 rel = (localMouse - new Vector2(canvasRect.width * 0.5f, canvasRect.height * 0.5f)) / Mathf.Max(1f, size);
+                Vector2 rel = new Vector2(
+                    (localMouse.x - canvasRect.width * 0.5f) / Mathf.Max(1f, baseW),
+                    (localMouse.y - canvasRect.height * 0.5f) / Mathf.Max(1f, baseH));
                 Pan = rel - (rel - Pan) * (Zoom / oldZoom);
 
                 e.Use();
@@ -1157,17 +1386,6 @@ public class HairTextureUVViewer
             else if (e.type == EventType.MouseDown && (e.button == 1 || e.button == 2 || (e.button == 0 && e.alt)))
             {
                 _isPanning = true;
-                e.Use();
-            }
-            else if (e.type == EventType.MouseDrag && _isPanning)
-            {
-                Pan += e.delta / Mathf.Max(1f, size);
-                e.Use();
-                onRepaintRequest?.Invoke();
-            }
-            else if (e.type == EventType.MouseUp && _isPanning)
-            {
-                _isPanning = false;
                 e.Use();
             }
             else if (ctx != null && ctx.IsValid)
@@ -1195,19 +1413,6 @@ public class HairTextureUVViewer
                         e.Use();
                     }
                 }
-                else if (e.type == EventType.MouseDrag && _isDraggingSelection && e.button == 0)
-                {
-                    if (ctx.PickIslandAtUV(mouseUV, subMeshFilter, out int hitIsl))
-                    {
-                        onUvIslandClickedOrDragged?.Invoke(hitIsl, _dragAddMode);
-                        e.Use();
-                    }
-                }
-                else if (e.type == EventType.MouseUp && _isDraggingSelection)
-                {
-                    _isDraggingSelection = false;
-                    e.Use();
-                }
             }
         }
 
@@ -1225,142 +1430,166 @@ public class HairTextureUVViewer
             if (Event.current.type == EventType.Repaint && ctx != null && ctx.IsValid)
             {
                 Material mat = HairSceneOverlayRenderer.GetGuiColoredMaterial();
-                mat.SetPass(0);
-
-                GL.PushMatrix();
-
-                var uvs = ctx.UVs;
-                var tris = ctx.Triangles;
-
-                Vector3 UVToGuiPoint(Vector2 uvCoord)
+                if (mat != null)
                 {
-                    // UV が 0..1 の外にある場合は 0..1 タイル内に折り返して表示
-                    float ux = uvCoord.x;
-                    float uy = uvCoord.y;
-                    float px = localTexRect.x + ux * localTexRect.width;
-                    float py = localTexRect.y + (1f - uy) * localTexRect.height;
-                    return new Vector3(px, py, 0f);
-                }
+                    mat.SetPass(0);
 
-                // 1. 全体のUVワイヤーフレーム（薄く表示）
-                if (ShowAllUVWire)
-                {
-                    GL.Begin(GL.LINES);
-                    GL.Color(new Color(0.85f, 0.85f, 0.85f, 0.16f));
-                    for (int i = 0; i < tris.Length; i++)
+                    GL.PushMatrix();
+
+                    var uvs = ctx.UVs;
+                    var tris = ctx.Triangles;
+
+                    Vector3 UVToGuiPoint(Vector2 uvCoord)
                     {
-                        var t = tris[i];
-                        if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
-
-                        Vector3 p0 = UVToGuiPoint(uvs[t.V0]);
-                        Vector3 p1 = UVToGuiPoint(uvs[t.V1]);
-                        Vector3 p2 = UVToGuiPoint(uvs[t.V2]);
-
-                        GL.Vertex(p0); GL.Vertex(p1);
-                        GL.Vertex(p1); GL.Vertex(p2);
-                        GL.Vertex(p2); GL.Vertex(p0);
+                        float px = localTexRect.x + uvCoord.x * localTexRect.width;
+                        float py = localTexRect.y + (1f - uvCoord.y) * localTexRect.height;
+                        return new Vector3(px, py, 0f);
                     }
-                    GL.End();
-                }
 
-                // 2. 選択中のアイランドのUV塗りつぶし
-                if (ShowSelectedFill && selectedIslands != null && selectedIslands.Count > 0)
-                {
-                    GL.Begin(GL.TRIANGLES);
-                    GL.Color(new Color(selectedColor.r, selectedColor.g, selectedColor.b, SelectedFillOpacity));
-                    foreach (int islId in selectedIslands)
+                    // 1. 全体のUVワイヤーフレーム（薄く表示・タイル外UVも0..1へ折り返して表示）
+                    if (ShowAllUVWire)
                     {
-                        if (islId < 0 || islId >= ctx.Islands.Count) continue;
-                        var isl = ctx.Islands[islId];
-                        if (subMeshFilter >= 0 && isl.PrimarySubMesh != subMeshFilter) continue;
-
-                        Vector2 tileShift = GetUVTileShift(isl.UVBounds);
-                        int[] gTris = isl.GlobalTriangles;
-                        for (int i = 0; i < gTris.Length; i++)
+                        GL.Begin(GL.LINES);
+                        GL.Color(new Color(0.85f, 0.85f, 0.85f, 0.16f));
+                        for (int i = 0; i < tris.Length; i++)
                         {
-                            var t = tris[gTris[i]];
-                            GL.Vertex(UVToGuiPoint(uvs[t.V0] - tileShift));
-                            GL.Vertex(UVToGuiPoint(uvs[t.V1] - tileShift));
-                            GL.Vertex(UVToGuiPoint(uvs[t.V2] - tileShift));
-                        }
-                    }
-                    GL.End();
-                }
+                            var t = tris[i];
+                            if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
 
-                // 3. 選択中のアイランドのUVワイヤーフレーム
-                if (ShowSelectedWire && selectedIslands != null && selectedIslands.Count > 0)
-                {
-                    GL.Begin(GL.LINES);
-                    GL.Color(new Color(selectedColor.r, selectedColor.g, selectedColor.b, 0.92f));
-                    foreach (int islId in selectedIslands)
-                    {
-                        if (islId < 0 || islId >= ctx.Islands.Count) continue;
-                        var isl = ctx.Islands[islId];
-                        if (subMeshFilter >= 0 && isl.PrimarySubMesh != subMeshFilter) continue;
+                            Vector2 a = uvs[t.V0];
+                            Vector2 b = uvs[t.V1];
+                            Vector2 c = uvs[t.V2];
+                            Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                            Vector3 p0 = UVToGuiPoint(a - tileShift);
+                            Vector3 p1 = UVToGuiPoint(b - tileShift);
+                            Vector3 p2 = UVToGuiPoint(c - tileShift);
 
-                        Vector2 tileShift = GetUVTileShift(isl.UVBounds);
-                        int[] gTris = isl.GlobalTriangles;
-                        for (int i = 0; i < gTris.Length; i++)
-                        {
-                            var t = tris[gTris[i]];
-                            Vector3 p0 = UVToGuiPoint(uvs[t.V0] - tileShift);
-                            Vector3 p1 = UVToGuiPoint(uvs[t.V1] - tileShift);
-                            Vector3 p2 = UVToGuiPoint(uvs[t.V2] - tileShift);
                             GL.Vertex(p0); GL.Vertex(p1);
                             GL.Vertex(p1); GL.Vertex(p2);
                             GL.Vertex(p2); GL.Vertex(p0);
                         }
+                        GL.End();
                     }
-                    GL.End();
-                }
 
-                // 4. ホバー中のアイランドのUVハイライト
-                if (hoveredIslandId >= 0 && hoveredIslandId < ctx.Islands.Count)
-                {
-                    var hIsl = ctx.Islands[hoveredIslandId];
-                    Vector2 tileShift = GetUVTileShift(hIsl.UVBounds);
-                    int[] gTris = hIsl.GlobalTriangles;
-
-                    GL.Begin(GL.TRIANGLES);
-                    GL.Color(new Color(hoverColor.r, hoverColor.g, hoverColor.b, 0.45f));
-                    for (int i = 0; i < gTris.Length; i++)
+                    // 2. 選択中のアイランドのUV塗りつぶし
+                    if (ShowSelectedFill && selectedIslands != null && selectedIslands.Count > 0)
                     {
-                        var t = tris[gTris[i]];
-                        GL.Vertex(UVToGuiPoint(uvs[t.V0] - tileShift));
-                        GL.Vertex(UVToGuiPoint(uvs[t.V1] - tileShift));
-                        GL.Vertex(UVToGuiPoint(uvs[t.V2] - tileShift));
-                    }
-                    GL.End();
+                        GL.Begin(GL.TRIANGLES);
+                        GL.Color(new Color(selectedColor.r, selectedColor.g, selectedColor.b, SelectedFillOpacity));
+                        foreach (int islId in selectedIslands)
+                        {
+                            if (islId < 0 || islId >= ctx.Islands.Count) continue;
+                            var isl = ctx.Islands[islId];
+                            if (subMeshFilter >= 0 && ctx.SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
 
+                            int[] gTris = isl.GlobalTriangles;
+                            for (int i = 0; i < gTris.Length; i++)
+                            {
+                                var t = tris[gTris[i]];
+                                if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+                                Vector2 a = uvs[t.V0];
+                                Vector2 b = uvs[t.V1];
+                                Vector2 c = uvs[t.V2];
+                                Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                                GL.Vertex(UVToGuiPoint(a - tileShift));
+                                GL.Vertex(UVToGuiPoint(b - tileShift));
+                                GL.Vertex(UVToGuiPoint(c - tileShift));
+                            }
+                        }
+                        GL.End();
+                    }
+
+                    // 3. 選択中のアイランドのUVワイヤーフレーム
+                    if (ShowSelectedWire && selectedIslands != null && selectedIslands.Count > 0)
+                    {
+                        GL.Begin(GL.LINES);
+                        GL.Color(new Color(selectedColor.r, selectedColor.g, selectedColor.b, 0.92f));
+                        foreach (int islId in selectedIslands)
+                        {
+                            if (islId < 0 || islId >= ctx.Islands.Count) continue;
+                            var isl = ctx.Islands[islId];
+                            if (subMeshFilter >= 0 && ctx.SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
+
+                            int[] gTris = isl.GlobalTriangles;
+                            for (int i = 0; i < gTris.Length; i++)
+                            {
+                                var t = tris[gTris[i]];
+                                if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+                                Vector2 a = uvs[t.V0];
+                                Vector2 b = uvs[t.V1];
+                                Vector2 c = uvs[t.V2];
+                                Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                                Vector3 p0 = UVToGuiPoint(a - tileShift);
+                                Vector3 p1 = UVToGuiPoint(b - tileShift);
+                                Vector3 p2 = UVToGuiPoint(c - tileShift);
+                                GL.Vertex(p0); GL.Vertex(p1);
+                                GL.Vertex(p1); GL.Vertex(p2);
+                                GL.Vertex(p2); GL.Vertex(p0);
+                            }
+                        }
+                        GL.End();
+                    }
+
+                    // 4. ホバー中のアイランドのUVハイライト
+                    if (hoveredIslandId >= 0 && hoveredIslandId < ctx.Islands.Count)
+                    {
+                        var hIsl = ctx.Islands[hoveredIslandId];
+                        if (subMeshFilter < 0 || !ctx.SplitBySubMesh || hIsl.PrimarySubMesh == subMeshFilter)
+                        {
+                            int[] gTris = hIsl.GlobalTriangles;
+
+                            GL.Begin(GL.TRIANGLES);
+                            GL.Color(new Color(hoverColor.r, hoverColor.g, hoverColor.b, 0.45f));
+                            for (int i = 0; i < gTris.Length; i++)
+                            {
+                                var t = tris[gTris[i]];
+                                if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+                                Vector2 a = uvs[t.V0];
+                                Vector2 b = uvs[t.V1];
+                                Vector2 c = uvs[t.V2];
+                                Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                                GL.Vertex(UVToGuiPoint(a - tileShift));
+                                GL.Vertex(UVToGuiPoint(b - tileShift));
+                                GL.Vertex(UVToGuiPoint(c - tileShift));
+                            }
+                            GL.End();
+
+                            GL.Begin(GL.LINES);
+                            GL.Color(new Color(hoverColor.r, hoverColor.g, hoverColor.b, 1.0f));
+                            for (int i = 0; i < gTris.Length; i++)
+                            {
+                                var t = tris[gTris[i]];
+                                if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+                                Vector2 a = uvs[t.V0];
+                                Vector2 b = uvs[t.V1];
+                                Vector2 c = uvs[t.V2];
+                                Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                                Vector3 p0 = UVToGuiPoint(a - tileShift);
+                                Vector3 p1 = UVToGuiPoint(b - tileShift);
+                                Vector3 p2 = UVToGuiPoint(c - tileShift);
+                                GL.Vertex(p0); GL.Vertex(p1);
+                                GL.Vertex(p1); GL.Vertex(p2);
+                                GL.Vertex(p2); GL.Vertex(p0);
+                            }
+                            GL.End();
+                        }
+                    }
+
+                    // 5. UV (0..1) 枠線
                     GL.Begin(GL.LINES);
-                    GL.Color(new Color(hoverColor.r, hoverColor.g, hoverColor.b, 1.0f));
-                    for (int i = 0; i < gTris.Length; i++)
-                    {
-                        var t = tris[gTris[i]];
-                        Vector3 p0 = UVToGuiPoint(uvs[t.V0] - tileShift);
-                        Vector3 p1 = UVToGuiPoint(uvs[t.V1] - tileShift);
-                        Vector3 p2 = UVToGuiPoint(uvs[t.V2] - tileShift);
-                        GL.Vertex(p0); GL.Vertex(p1);
-                        GL.Vertex(p1); GL.Vertex(p2);
-                        GL.Vertex(p2); GL.Vertex(p0);
-                    }
+                    GL.Color(new Color(0.5f, 0.5f, 0.5f, 0.8f));
+                    Vector3 c00 = new Vector3(localTexRect.xMin, localTexRect.yMin, 0f);
+                    Vector3 c10 = new Vector3(localTexRect.xMax, localTexRect.yMin, 0f);
+                    Vector3 c11 = new Vector3(localTexRect.xMax, localTexRect.yMax, 0f);
+                    Vector3 c01 = new Vector3(localTexRect.xMin, localTexRect.yMax, 0f);
+                    GL.Vertex(c00); GL.Vertex(c10);
+                    GL.Vertex(c10); GL.Vertex(c11);
+                    GL.Vertex(c11); GL.Vertex(c01);
+                    GL.Vertex(c01); GL.Vertex(c00);
                     GL.End();
+
+                    GL.PopMatrix();
                 }
-
-                // 5. UV (0..1) 枠線
-                GL.Begin(GL.LINES);
-                GL.Color(new Color(0.5f, 0.5f, 0.5f, 0.8f));
-                Vector3 c00 = new Vector3(localTexRect.xMin, localTexRect.yMin, 0f);
-                Vector3 c10 = new Vector3(localTexRect.xMax, localTexRect.yMin, 0f);
-                Vector3 c11 = new Vector3(localTexRect.xMax, localTexRect.yMax, 0f);
-                Vector3 c01 = new Vector3(localTexRect.xMin, localTexRect.yMax, 0f);
-                GL.Vertex(c00); GL.Vertex(c10);
-                GL.Vertex(c10); GL.Vertex(c11);
-                GL.Vertex(c11); GL.Vertex(c01);
-                GL.Vertex(c01); GL.Vertex(c00);
-                GL.End();
-
-                GL.PopMatrix();
             }
         }
         GUI.EndClip();
@@ -1369,9 +1598,63 @@ public class HairTextureUVViewer
     public static Vector2 GetUVTileShift(Rect uvBounds)
     {
         Vector2 c = uvBounds.center;
+        if (float.IsNaN(c.x) || float.IsInfinity(c.x) || float.IsNaN(c.y) || float.IsInfinity(c.y))
+            return Vector2.zero;
         if (c.x >= 0f && c.x <= 1f && c.y >= 0f && c.y <= 1f)
             return Vector2.zero;
         return new Vector2(Mathf.Floor(c.x), Mathf.Floor(c.y));
+    }
+
+    public static Vector2 GetTriangleTileShift(Vector2 a, Vector2 b, Vector2 c)
+    {
+        Vector2 center = (a + b + c) * (1f / 3f);
+        if (float.IsNaN(center.x) || float.IsInfinity(center.x) || float.IsNaN(center.y) || float.IsInfinity(center.y))
+            return Vector2.zero;
+        if (center.x >= 0f && center.x <= 1f && center.y >= 0f && center.y <= 1f)
+            return Vector2.zero;
+        return new Vector2(Mathf.Floor(center.x), Mathf.Floor(center.y));
+    }
+
+    public static void GetTriangleUVTileRange(
+        Vector2 a, Vector2 b, Vector2 c,
+        out int minTx, out int maxTx, out int minTy, out int maxTy)
+    {
+        if (float.IsNaN(a.x) || float.IsInfinity(a.x) || float.IsNaN(a.y) || float.IsInfinity(a.y) ||
+            float.IsNaN(b.x) || float.IsInfinity(b.x) || float.IsNaN(b.y) || float.IsInfinity(b.y) ||
+            float.IsNaN(c.x) || float.IsInfinity(c.x) || float.IsNaN(c.y) || float.IsInfinity(c.y))
+        {
+            minTx = maxTx = minTy = maxTy = 0;
+            return;
+        }
+
+        float minU = Mathf.Min(a.x, Mathf.Min(b.x, c.x));
+        float maxU = Mathf.Max(a.x, Mathf.Max(b.x, c.x));
+        float minV = Mathf.Min(a.y, Mathf.Min(b.y, c.y));
+        float maxV = Mathf.Max(a.y, Mathf.Max(b.y, c.y));
+
+        minTx = Mathf.FloorToInt(minU);
+        maxTx = Mathf.FloorToInt(maxU);
+        minTy = Mathf.FloorToInt(minV);
+        maxTy = Mathf.FloorToInt(maxV);
+
+        // ちょうど境界上の数値誤差（例: 1.0ちょうど）で余分なタイルを増やさない
+        if (maxTx > minTx && Mathf.Approximately(maxU, maxTx)) maxTx--;
+        if (maxTy > minTy && Mathf.Approximately(maxV, maxTy)) maxTy--;
+
+        // 極端なタイリングUVでフリーズしないよう最大スパンを制限
+        const int MAX_TILE_SPAN = 4;
+        if (maxTx - minTx > MAX_TILE_SPAN)
+        {
+            int centerTx = Mathf.FloorToInt((minU + maxU) * 0.5f);
+            minTx = centerTx;
+            maxTx = centerTx;
+        }
+        if (maxTy - minTy > MAX_TILE_SPAN)
+        {
+            int centerTy = Mathf.FloorToInt((minV + maxV) * 0.5f);
+            minTy = centerTy;
+            maxTy = centerTy;
+        }
     }
 }
 
@@ -1396,17 +1679,38 @@ public static class HairTextureProcessor
             return white;
         }
 
+        if (sourceTex is Texture2D readableTex &&
+            readableTex.isReadable &&
+            readableTex.width == targetWidth &&
+            readableTex.height == targetHeight)
+        {
+            return readableTex.GetPixels32();
+        }
+
+        bool isLinearProject = QualitySettings.activeColorSpace == ColorSpace.Linear;
+        bool isSourceSRGB = GraphicsFormatUtility.IsSRGBFormat(sourceTex.graphicsFormat);
+        bool useSRGBBlit = isLinearProject && isSourceSRGB;
+
+        RenderTextureReadWrite rtReadWrite = isLinearProject
+            ? (isSourceSRGB ? RenderTextureReadWrite.sRGB : RenderTextureReadWrite.Linear)
+            : RenderTextureReadWrite.Default;
+
         RenderTexture prevRt = RenderTexture.active;
+        bool prevSRGBWrite = GL.sRGBWrite;
         RenderTexture tempRt = RenderTexture.GetTemporary(
             targetWidth,
             targetHeight,
             0,
             RenderTextureFormat.ARGB32,
-            RenderTextureReadWrite.sRGB);
+            rtReadWrite);
 
-        Texture2D tempTex = new Texture2D(targetWidth, targetHeight, TextureFormat.RGBA32, false, false);
+        Texture2D tempTex = new Texture2D(targetWidth, targetHeight, TextureFormat.RGBA32, false, !useSRGBBlit)
+        {
+            hideFlags = HideFlags.HideAndDontSave
+        };
         try
         {
+            GL.sRGBWrite = useSRGBBlit;
             Graphics.Blit(sourceTex, tempRt);
             RenderTexture.active = tempRt;
             tempTex.ReadPixels(new Rect(0, 0, targetWidth, targetHeight), 0, 0, false);
@@ -1415,6 +1719,7 @@ public static class HairTextureProcessor
         }
         finally
         {
+            GL.sRGBWrite = prevSRGBWrite;
             RenderTexture.active = prevRt;
             RenderTexture.ReleaseTemporary(tempRt);
             UnityEngine.Object.DestroyImmediate(tempTex);
@@ -1479,14 +1784,13 @@ public static class HairTextureProcessor
         var uvs = ctx.UVs;
         var tris = ctx.Triangles;
 
-        // 1. 選択されたアイランドのUV三角形を distGrid = 0 としてラスタライズ
+        // 1. 選択されたアイランドのUV三角形を distGrid = 0 としてラスタライズ（複数タイル・境界跨ぎUVに対応）
         foreach (int islId in selectedIslands)
         {
             if (islId < 0 || islId >= ctx.Islands.Count) continue;
             var isl = ctx.Islands[islId];
-            if (subMeshFilter >= 0 && isl.PrimarySubMesh != subMeshFilter) continue;
+            if (subMeshFilter >= 0 && ctx.SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
 
-            Vector2 tileShift = HairTextureUVViewer.GetUVTileShift(isl.UVBounds);
             int[] gTris = isl.GlobalTriangles;
 
             for (int i = 0; i < gTris.Length; i++)
@@ -1494,17 +1798,13 @@ public static class HairTextureProcessor
                 var t = tris[gTris[i]];
                 if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
 
-                Vector2 uv0 = uvs[t.V0] - tileShift;
-                Vector2 uv1 = uvs[t.V1] - tileShift;
-                Vector2 uv2 = uvs[t.V2] - tileShift;
-
-                RasterizeTriangleToGrid(uv0, uv1, uv2, width, height, distGrid, 0);
+                RasterizeWrappedTriangleToGrid(uvs[t.V0], uvs[t.V1], uvs[t.V2], width, height, distGrid, 0);
             }
         }
 
         // 2. 非選択アイランド保護用のブロックグリッド作成
         byte[] unselectedGuard = null;
-        if (protectUnselectedIslands && paddingPixels > 0)
+        if (protectUnselectedIslands && (paddingPixels > 0 || featherPixels > 0))
         {
             unselectedGuard = new byte[totalPixels];
             int[] tempGuardDist = new int[totalPixels];
@@ -1514,20 +1814,15 @@ public static class HairTextureProcessor
             {
                 if (selectedIslands.Contains(islId)) continue;
                 var isl = ctx.Islands[islId];
-                if (subMeshFilter >= 0 && isl.PrimarySubMesh != subMeshFilter) continue;
+                if (subMeshFilter >= 0 && ctx.SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
 
-                Vector2 tileShift = HairTextureUVViewer.GetUVTileShift(isl.UVBounds);
                 int[] gTris = isl.GlobalTriangles;
                 for (int i = 0; i < gTris.Length; i++)
                 {
                     var t = tris[gTris[i]];
                     if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
 
-                    Vector2 uv0 = uvs[t.V0] - tileShift;
-                    Vector2 uv1 = uvs[t.V1] - tileShift;
-                    Vector2 uv2 = uvs[t.V2] - tileShift;
-
-                    RasterizeTriangleToGrid(uv0, uv1, uv2, width, height, tempGuardDist, 0);
+                    RasterizeWrappedTriangleToGrid(uvs[t.V0], uvs[t.V1], uvs[t.V2], width, height, tempGuardDist, 0);
                 }
             }
 
@@ -1621,6 +1916,21 @@ public static class HairTextureProcessor
         return mask;
     }
 
+    private static void RasterizeWrappedTriangleToGrid(
+        Vector2 uv0, Vector2 uv1, Vector2 uv2,
+        int width, int height, int[] distGrid, int targetValue)
+    {
+        HairTextureUVViewer.GetTriangleUVTileRange(uv0, uv1, uv2, out int minTx, out int maxTx, out int minTy, out int maxTy);
+        for (int ty = minTy; ty <= maxTy; ty++)
+        {
+            for (int tx = minTx; tx <= maxTx; tx++)
+            {
+                Vector2 shift = new Vector2(tx, ty);
+                RasterizeTriangleToGrid(uv0 - shift, uv1 - shift, uv2 - shift, width, height, distGrid, targetValue);
+            }
+        }
+    }
+
     private static void RasterizeTriangleToGrid(
         Vector2 uv0, Vector2 uv1, Vector2 uv2,
         int width, int height, int[] distGrid, int targetValue)
@@ -1632,11 +1942,18 @@ public static class HairTextureProcessor
         float x2 = uv2.x * width;
         float y2 = uv2.y * height;
 
-        // 0.5px 膨張したバウンディングボックスでラスタライズし、微小な隙間や極細ポリゴンも確実に拾う
-        int minX = Mathf.Clamp(Mathf.FloorToInt(Mathf.Min(x0, Mathf.Min(x1, x2)) - 0.5f), 0, width - 1);
-        int maxX = Mathf.Clamp(Mathf.CeilToInt(Mathf.Max(x0, Mathf.Max(x1, x2)) + 0.5f), 0, width - 1);
-        int minY = Mathf.Clamp(Mathf.FloorToInt(Mathf.Min(y0, Mathf.Min(y1, y2)) - 0.5f), 0, height - 1);
-        int maxY = Mathf.Clamp(Mathf.CeilToInt(Mathf.Max(y0, Mathf.Max(y1, y2)) + 0.5f), 0, height - 1);
+        // 0.5px 膨張したバウンディングボックスを算出し、完全に領域外なら早期リターン
+        int minXRaw = Mathf.FloorToInt(Mathf.Min(x0, Mathf.Min(x1, x2)) - 0.5f);
+        int maxXRaw = Mathf.CeilToInt(Mathf.Max(x0, Mathf.Max(x1, x2)) + 0.5f);
+        int minYRaw = Mathf.FloorToInt(Mathf.Min(y0, Mathf.Min(y1, y2)) - 0.5f);
+        int maxYRaw = Mathf.CeilToInt(Mathf.Max(y0, Mathf.Max(y1, y2)) + 0.5f);
+        if (maxXRaw < 0 || minXRaw >= width || maxYRaw < 0 || minYRaw >= height)
+            return;
+
+        int minX = Mathf.Clamp(minXRaw, 0, width - 1);
+        int maxX = Mathf.Clamp(maxXRaw, 0, width - 1);
+        int minY = Mathf.Clamp(minYRaw, 0, height - 1);
+        int maxY = Mathf.Clamp(maxYRaw, 0, height - 1);
 
         // 三角形の頂点およびエッジ自体も確実に塗る（面積が1px未満の極小UVポリゴン対策）
         PlotLineToGrid(Mathf.RoundToInt(x0), Mathf.RoundToInt(y0), Mathf.RoundToInt(x1), Mathf.RoundToInt(y1), width, height, distGrid, targetValue);
@@ -1827,15 +2144,25 @@ public static class HairTextureProcessor
     }
 
     /// <summary>
+    /// アセット相対パス ("Assets/...") をプロジェクトルート基準の絶対パスに変換する。
+    /// </summary>
+    public static string AssetPathToFullPath(string assetPath)
+    {
+        string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+        return Path.GetFullPath(Path.Combine(projectRoot, assetPath));
+    }
+
+    /// <summary>
     /// 重複しない連番アセットパスを生成する（例: Assets/Folder/BaseName_Suffix-000.ext）
     /// </summary>
     public static string GenerateUniqueAssetPath(string folderPath, string baseName, string suffixMarker, string extensionWithDot)
     {
-        if (string.IsNullOrEmpty(folderPath) || !folderPath.StartsWith("Assets", StringComparison.OrdinalIgnoreCase))
+        folderPath = string.IsNullOrEmpty(folderPath) ? "Assets" : folderPath.Replace('\\', '/').TrimEnd('/');
+        if (!folderPath.Equals("Assets", StringComparison.OrdinalIgnoreCase) &&
+            !folderPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
         {
             folderPath = "Assets";
         }
-        folderPath = folderPath.Replace('\\', '/').TrimEnd('/');
 
         EnsureAssetFolderExists(folderPath);
 
@@ -1849,7 +2176,7 @@ public static class HairTextureProcessor
         for (int i = 0; i < 1000; i++)
         {
             string candidate = $"{folderPath}/{safeName}{suffixMarker}{i:000}{extensionWithDot}";
-            if (AssetDatabase.LoadMainAssetAtPath(candidate) == null && !File.Exists(candidate))
+            if (AssetDatabase.LoadMainAssetAtPath(candidate) == null && !File.Exists(AssetPathToFullPath(candidate)))
             {
                 return candidate;
             }

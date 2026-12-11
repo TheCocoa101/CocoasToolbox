@@ -147,6 +147,7 @@ public class AnimationPathAdjuster : EditorWindow
     [SerializeField] private string _prependFolderText = "";
     [SerializeField] private PrependInsertMode _prependInsertMode = PrependInsertMode.AtRoot;
     [SerializeField] private string _directTargetPathText = "";
+    [SerializeField] private bool _directTargetIsRoot = false;
     [SerializeField] private Transform _droppedTargetTransform;
     [SerializeField] private int _stripDepthCount = 1;
     [SerializeField] private string _stripPrefixText = "";
@@ -161,12 +162,14 @@ public class AnimationPathAdjuster : EditorWindow
 
     [SerializeField] private SaveOutputMode _saveOutputMode = SaveOutputMode.OverwriteInPlace;
     [SerializeField] private string _copySaveFolder = "";
+    [SerializeField] private bool _foldDiffPreview = true;
     [SerializeField] private bool _foldResults = true;
     [SerializeField] private List<ExecutionResultItem> _results = new List<ExecutionResultItem>();
 
     [SerializeField] private Vector2 _scrollMain;
     [SerializeField] private Vector2 _scrollClips;
     [SerializeField] private Vector2 _scrollList;
+    [SerializeField] private Vector2 _scrollDiffPreview;
     [SerializeField] private string _statusMessage = "";
     [SerializeField] private MessageType _statusType = MessageType.Info;
 
@@ -177,6 +180,8 @@ public class AnimationPathAdjuster : EditorWindow
     private readonly List<CurveElementEntry> _allElements = new List<CurveElementEntry>();
     private readonly List<PathGroupEntry> _pathGroups = new List<PathGroupEntry>();
     private bool _needsRescan = true;
+    private bool _isExecuting = false;
+    private bool _hasAnyRootAnimatorBinding = false;
     private int _lastClickedPathIndex = -1;
     private int _lastClickedElementVisibleIndex = -1;
 
@@ -271,8 +276,9 @@ public class AnimationPathAdjuster : EditorWindow
         win.Focus();
         if (clip != null)
         {
+            bool wasEmpty = win._clips.Count == 0;
             win.AddAssetOrContainer(clip);
-            win.ScanAllClips(preserveSelection: false);
+            win.ScanAllClips(preserveSelection: !wasEmpty);
         }
     }
 
@@ -287,10 +293,13 @@ public class AnimationPathAdjuster : EditorWindow
         if (animator != null)
         {
             win._avatarRoot = animator.transform;
+            win._autoDetectedPathMap.Clear();
+            win._useAutoDetectedMap = false;
             if (animator.runtimeAnimatorController != null)
             {
+                bool wasEmpty = win._clips.Count == 0;
                 win.AddAssetOrContainer(animator.runtimeAnimatorController);
-                win.ScanAllClips(preserveSelection: false);
+                win.ScanAllClips(preserveSelection: !wasEmpty);
             }
             win.Repaint();
         }
@@ -305,12 +314,30 @@ public class AnimationPathAdjuster : EditorWindow
         minSize = new Vector2(500f, 600f);
         Undo.undoRedoPerformed -= OnUndoRedoPerformed;
         Undo.undoRedoPerformed += OnUndoRedoPerformed;
+        EditorApplication.projectChanged -= OnProjectChanged;
+        EditorApplication.projectChanged += OnProjectChanged;
         _needsRescan = true;
     }
 
     private void OnDisable()
     {
         Undo.undoRedoPerformed -= OnUndoRedoPerformed;
+        EditorApplication.projectChanged -= OnProjectChanged;
+        _executeButtonStyle = null;
+        _dropBoxStyle = null;
+        _badgeRightStyle = null;
+        _previewArrowStyle = null;
+        _missingBadgeStyle = null;
+        _validBadgeStyle = null;
+        _wrapMiniStyle = null;
+        _rowLabelButtonStyle = null;
+    }
+
+    private void OnProjectChanged()
+    {
+        if (_isExecuting) return;
+        _needsRescan = true;
+        Repaint();
     }
 
     private void OnUndoRedoPerformed()
@@ -344,7 +371,8 @@ public class AnimationPathAdjuster : EditorWindow
         DrawEditRuleSection();
         EditorGUILayout.Space(8f);
 
-        bool triggerExecute = DrawSaveAndExecuteSection();
+        bool triggerPickCopyFolder = false;
+        bool triggerExecute = DrawSaveAndExecuteSection(ref triggerPickCopyFolder);
 
         EditorGUILayout.Space(6f);
         DrawResultsSection();
@@ -356,6 +384,12 @@ public class AnimationPathAdjuster : EditorWindow
             EditorGUILayout.Space(4f);
             EditorGUILayout.HelpBox(_statusMessage, _statusType);
             EditorGUILayout.Space(4f);
+        }
+
+        if (triggerPickCopyFolder)
+        {
+            PickCopySaveFolderWithDialog();
+            GUIUtility.ExitGUI();
         }
 
         if (triggerExecute)
@@ -385,7 +419,7 @@ public class AnimationPathAdjuster : EditorWindow
         {
             // ドラッグ＆ドロップエリア
             Rect dropRect = GUILayoutUtility.GetRect(0f, 40f, GUILayout.ExpandWidth(true));
-            GUI.Box(dropRect, "ここに .anim ファイル / フォルダ / AnimatorController をドロップ\n（複数まとめてドロップ可能）", DropBoxStyle);
+            GUI.Box(dropRect, "ここに .anim / フォルダ / AnimatorController / FBX をドロップ\n（複数まとめてドロップ可能）", DropBoxStyle);
             HandleClipDragAndDrop(dropRect);
 
             EditorGUILayout.Space(3f);
@@ -429,10 +463,49 @@ public class AnimationPathAdjuster : EditorWindow
 
                 if (_foldClipList)
                 {
+                    bool batchToggled = false;
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        if (GUILayout.Button("全有効", EditorStyles.miniButtonLeft, GUILayout.Width(54f)))
+                        {
+                            foreach (var c in _clips)
+                            {
+                                if (c != null && c.Clip != null && !c.Enabled)
+                                {
+                                    c.Enabled = true;
+                                    batchToggled = true;
+                                }
+                            }
+                        }
+                        if (GUILayout.Button("全無効", EditorStyles.miniButtonRight, GUILayout.Width(54f)))
+                        {
+                            foreach (var c in _clips)
+                            {
+                                if (c != null && c.Clip != null && c.Enabled)
+                                {
+                                    c.Enabled = false;
+                                    batchToggled = true;
+                                }
+                            }
+                        }
+                        if (readOnlyCount > 0 && GUILayout.Button("読取専用を無効", EditorStyles.miniButton, GUILayout.Width(96f)))
+                        {
+                            foreach (var c in _clips)
+                            {
+                                if (c != null && c.Clip != null && c.IsReadOnly && c.Enabled)
+                                {
+                                    c.Enabled = false;
+                                    batchToggled = true;
+                                }
+                            }
+                        }
+                        GUILayout.FlexibleSpace();
+                    }
+
                     float h = Mathf.Min(_clips.Count * 22f + 6f, 130f);
                     _scrollClips = EditorGUILayout.BeginScrollView(_scrollClips, GUILayout.Height(h));
                     int removeIdx = -1;
-                    bool toggled = false;
+                    bool toggled = batchToggled;
 
                     for (int i = 0; i < _clips.Count; i++)
                     {
@@ -455,7 +528,7 @@ public class AnimationPathAdjuster : EditorWindow
                             }
 
                             if (ce.IsReadOnly)
-                                GUILayout.Label("[読取専用]", MissingBadgeStyle, GUILayout.Width(64f));
+                                GUILayout.Label(new GUIContent("[読取専用]", "FBX内包・Controller内包・Packages配下・またはOS読取専用ファイルのため直接上書きできません。複製保存モードを使用してください。"), MissingBadgeStyle, GUILayout.Width(64f));
 
                             if (GUILayout.Button("×", EditorStyles.miniButton, GUILayout.Width(22f)))
                                 removeIdx = i;
@@ -544,9 +617,19 @@ public class AnimationPathAdjuster : EditorWindow
             if (nextMode != (int)_selectionMode)
             {
                 _selectionMode = (SelectionViewMode)nextMode;
-                // モード切替時にグループ選択状態を要素側へ同期（パス単位で選んでいた対象をそのまま個別画面でも維持）
+                _scrollList = Vector2.zero;
+                _lastClickedPathIndex = -1;
+                _lastClickedElementVisibleIndex = -1;
+                // モード切替時に選択状態を相互同期
                 if (_selectionMode == SelectionViewMode.ByIndividualElement)
+                {
                     SyncPathGroupSelectionToElements();
+                }
+                else
+                {
+                    RebuildPathGroupsFromFilteredElements(preserveGroupChecks: false);
+                    SyncElementSelectionToPathGroups();
+                }
             }
 
             EditorGUILayout.Space(4f);
@@ -567,19 +650,41 @@ public class AnimationPathAdjuster : EditorWindow
                         "Transform (位置・回転・スケール) のみ",
                         "その他のコンポーネントのみ"
                     });
-                if (EditorGUI.EndChangeCheck() && _selectionMode == SelectionViewMode.ByPathGroup)
+                if (EditorGUI.EndChangeCheck())
                 {
+                    _scrollList = Vector2.zero;
+                    _lastClickedPathIndex = -1;
+                    _lastClickedElementVisibleIndex = -1;
                     RebuildPathGroupsFromFilteredElements(preserveGroupChecks: true);
                 }
 
                 GUILayout.Space(6f);
                 GUILayout.Label("検索:", GUILayout.Width(32f));
+                EditorGUI.BeginChangeCheck();
                 _searchFilter = EditorGUILayout.TextField(_searchFilter, GUILayout.MinWidth(90f));
+                if (EditorGUI.EndChangeCheck())
+                {
+                    _scrollList = Vector2.zero;
+                    _lastClickedPathIndex = -1;
+                    _lastClickedElementVisibleIndex = -1;
+                }
                 if (!string.IsNullOrEmpty(_searchFilter) && GUILayout.Button("×", EditorStyles.miniButton, GUILayout.Width(20f)))
                 {
                     _searchFilter = "";
+                    _scrollList = Vector2.zero;
+                    _lastClickedPathIndex = -1;
+                    _lastClickedElementVisibleIndex = -1;
                     GUI.FocusControl(null);
                 }
+            }
+
+            if (_hasAnyRootAnimatorBinding)
+            {
+                _includeRootAnimatorBindings = EditorGUILayout.ToggleLeft(
+                    new GUIContent(
+                        "RootのAnimatorカーブも変更対象に含める（上級者向け）",
+                        "通常はHumanoid筋肉カーブやAnimatorパラメータの破損を防ぐため、Root(空パス)のAnimatorカーブは保護されています。"),
+                    _includeRootAnimatorBindings);
             }
 
             if (_clips.Count == 0 || _allElements.Count == 0)
@@ -647,14 +752,43 @@ public class AnimationPathAdjuster : EditorWindow
         EditorGUILayout.Space(3f);
 
         int selectedGroupCount = _pathGroups.Count(g => g.Selected && (!g.IsRootAnimatorCurveOnly || _includeRootAnimatorBindings));
-        EditorGUILayout.LabelField(
-            $"検出パス: {visibleGroups.Count} 件表示中（選択中: {selectedGroupCount} パス） — 行クリック・Shift範囲選択に対応",
-            EditorStyles.miniLabel);
+        int visibleSelectedCount = visibleGroups.Count(g => g.Selected && (!g.IsRootAnimatorCurveOnly || _includeRootAnimatorBindings));
+        int hiddenSelectedCount = selectedGroupCount - visibleSelectedCount;
+
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            EditorGUILayout.LabelField(
+                $"検出パス: {visibleGroups.Count} 件表示中（選択中: {selectedGroupCount} パス） — 行クリック・Shift範囲選択に対応",
+                EditorStyles.miniLabel);
+
+            if (hiddenSelectedCount > 0)
+            {
+                GUILayout.Label($"⚠ 非表示選択: {hiddenSelectedCount}件", MissingBadgeStyle, GUILayout.ExpandWidth(false));
+                if (GUILayout.Button("非表示を解除", EditorStyles.miniButton, GUILayout.Width(82f)))
+                {
+                    var visSet = new HashSet<PathGroupEntry>(visibleGroups);
+                    foreach (var g in _pathGroups)
+                    {
+                        if (!visSet.Contains(g))
+                            g.Selected = false;
+                    }
+                }
+            }
+        }
 
         float boxHeight = Mathf.Clamp(visibleGroups.Count * VIRTUAL_ROW_HEIGHT + 8f, 66f, 220f);
         _scrollList = EditorGUILayout.BeginScrollView(_scrollList, "box", GUILayout.Height(boxHeight));
 
         int totalRows = visibleGroups.Count;
+        if (totalRows == 0)
+        {
+            GUILayout.FlexibleSpace();
+            EditorGUILayout.LabelField("条件に一致するパスがありません。", EditorStyles.centeredGreyMiniLabel);
+            GUILayout.FlexibleSpace();
+            EditorGUILayout.EndScrollView();
+            return;
+        }
+
         int firstRow = Mathf.Clamp(Mathf.FloorToInt(_scrollList.y / VIRTUAL_ROW_HEIGHT) - 2, 0, Mathf.Max(0, totalRows - 1));
         int visibleRowCount = Mathf.CeilToInt(boxHeight / VIRTUAL_ROW_HEIGHT) + 5;
         int lastRow = Mathf.Min(totalRows, firstRow + visibleRowCount);
@@ -679,7 +813,11 @@ public class AnimationPathAdjuster : EditorWindow
                 }
 
                 string displayPath = string.IsNullOrEmpty(g.Path) ? "(Root / ルート直下)" : g.Path;
-                if (_avatarRoot != null && !g.IsRootAnimatorCurveOnly)
+                if (disabledRoot)
+                {
+                    GUILayout.Label(new GUIContent("[Root保護]", "RootのAnimatorカーブ（Humanoid筋肉・パラメータ等）は破損防止のため保護されています。"), MissingBadgeStyle, GUILayout.Width(64f));
+                }
+                else if (_avatarRoot != null && !g.IsRootAnimatorCurveOnly)
                 {
                     var st = ValidatePathGroupOnAvatar(g.Path, g.Elements);
                     if (st == PathValidationState.MissingObject)
@@ -690,7 +828,10 @@ public class AnimationPathAdjuster : EditorWindow
                         GUILayout.Label(new GUIContent("✓", "基準アバター上で実在確認済みです。"), ValidBadgeStyle, GUILayout.Width(16f));
                 }
 
-                if (GUILayout.Button(new GUIContent(displayPath, $"{displayPath}\n{g.SummaryBadge}"), RowLabelButtonStyle, GUILayout.MinWidth(90f), GUILayout.ExpandWidth(true)))
+                string rowTooltip = disabledRoot
+                    ? $"{displayPath}\n{g.SummaryBadge}\n※RootのAnimatorカーブは保護されています"
+                    : $"{displayPath}\n{g.SummaryBadge}";
+                if (GUILayout.Button(new GUIContent(displayPath, rowTooltip), RowLabelButtonStyle, GUILayout.MinWidth(90f), GUILayout.ExpandWidth(true)))
                 {
                     ApplyRangeOrSingleTogglePathGroups(visibleGroups, vi, !curChecked);
                 }
@@ -702,13 +843,25 @@ public class AnimationPathAdjuster : EditorWindow
                     if (!string.Equals(previewNew, g.Path, StringComparison.Ordinal))
                     {
                         string newDisp = string.IsNullOrEmpty(previewNew) ? "(Root)" : previewNew;
-                        string okMark = "";
+                        string statusSuffix = "";
+                        string statusHint = "";
+                        GUIStyle arrowStyle = PreviewArrowStyle;
                         if (_avatarRoot != null)
                         {
                             var afterSt = ValidatePathGroupOnAvatar(previewNew, g.Elements);
-                            if (afterSt == PathValidationState.Valid) okMark = " ✓";
+                            if (afterSt == PathValidationState.Valid)
+                            {
+                                statusSuffix = " ✓";
+                                statusHint = "\n(変更後パスは基準アバター上で有効です)";
+                            }
+                            else
+                            {
+                                statusSuffix = " ⚠";
+                                statusHint = "\n(注意: 変更後パスは基準アバター上で見つかりません)";
+                                arrowStyle = MissingBadgeStyle;
+                            }
                         }
-                        GUILayout.Label(new GUIContent($"→ {newDisp}{okMark}", $"変更後パス: {newDisp}"), PreviewArrowStyle, GUILayout.MaxWidth(210f));
+                        GUILayout.Label(new GUIContent($"→ {newDisp}{statusSuffix}", $"変更後パス: {newDisp}{statusHint}"), arrowStyle, GUILayout.MaxWidth(210f));
                     }
                 }
 
@@ -727,14 +880,20 @@ public class AnimationPathAdjuster : EditorWindow
         // 対象クリップ絞り込みドロップダウン（複数登録時）
         if (_clips.Count > 1)
         {
-            var clipLabels = new List<string> { $"すべての有効な .anim を表示 ({_clips.Count(c => c.Enabled)} 件)" };
+            var clipLabels = new List<string> { $"すべての有効な .anim を表示 ({_clips.Count(c => c != null && c.Clip != null && c.Enabled)} 件)" };
             for (int i = 0; i < _clips.Count; i++)
             {
-                string cName = _clips[i].Clip != null ? _clips[i].Clip.name : "(Missing)";
+                string cName = _clips[i] != null && _clips[i].Clip != null ? _clips[i].Clip.name : "(Missing)";
                 clipLabels.Add($"{i + 1}: {cName}");
             }
             _individualClipFilterIndex = Mathf.Clamp(_individualClipFilterIndex, 0, clipLabels.Count - 1);
+            EditorGUI.BeginChangeCheck();
             _individualClipFilterIndex = EditorGUILayout.Popup("表示する .anim", _individualClipFilterIndex, clipLabels.ToArray());
+            if (EditorGUI.EndChangeCheck())
+            {
+                _scrollList = Vector2.zero;
+                _lastClickedElementVisibleIndex = -1;
+            }
         }
         else
         {
@@ -786,14 +945,43 @@ public class AnimationPathAdjuster : EditorWindow
         EditorGUILayout.Space(3f);
 
         int totalSelected = _allElements.Count(e => e.Selected && (!IsProtectedRootAnimatorElement(e) || _includeRootAnimatorBindings));
-        EditorGUILayout.LabelField(
-            $"表示要素: {visibleElements.Count} / {_allElements.Count} 件（選択中: {totalSelected} 要素） — Shift+クリックで範囲選択可能",
-            EditorStyles.miniLabel);
+        int visibleSelected = visibleElements.Count(e => e.Selected && (!IsProtectedRootAnimatorElement(e) || _includeRootAnimatorBindings));
+        int hiddenSelected = totalSelected - visibleSelected;
+
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            EditorGUILayout.LabelField(
+                $"表示要素: {visibleElements.Count} / {_allElements.Count} 件（選択中: {totalSelected} 要素） — Shift+クリックで範囲選択可能",
+                EditorStyles.miniLabel);
+
+            if (hiddenSelected > 0)
+            {
+                GUILayout.Label($"⚠ 非表示選択: {hiddenSelected}件", MissingBadgeStyle, GUILayout.ExpandWidth(false));
+                if (GUILayout.Button("非表示を解除", EditorStyles.miniButton, GUILayout.Width(82f)))
+                {
+                    var visSet = new HashSet<int>(visibleElements.Select(e => e.GlobalId));
+                    foreach (var el in _allElements)
+                    {
+                        if (!visSet.Contains(el.GlobalId))
+                            el.Selected = false;
+                    }
+                }
+            }
+        }
 
         float boxHeight = Mathf.Clamp(visibleElements.Count * VIRTUAL_ROW_HEIGHT + 8f, 80f, 240f);
         _scrollList = EditorGUILayout.BeginScrollView(_scrollList, "box", GUILayout.Height(boxHeight));
 
         int totalRows = visibleElements.Count;
+        if (totalRows == 0)
+        {
+            GUILayout.FlexibleSpace();
+            EditorGUILayout.LabelField("条件に一致するアニメーション要素がありません。", EditorStyles.centeredGreyMiniLabel);
+            GUILayout.FlexibleSpace();
+            EditorGUILayout.EndScrollView();
+            return;
+        }
+
         int firstRow = Mathf.Clamp(Mathf.FloorToInt(_scrollList.y / VIRTUAL_ROW_HEIGHT) - 2, 0, Mathf.Max(0, totalRows - 1));
         int visibleRowCount = Mathf.CeilToInt(boxHeight / VIRTUAL_ROW_HEIGHT) + 5;
         int lastRow = Mathf.Min(totalRows, firstRow + visibleRowCount);
@@ -819,13 +1007,17 @@ public class AnimationPathAdjuster : EditorWindow
                     ApplyRangeOrSingleToggleElements(visibleElements, vi, nextChecked);
                 }
 
-                if (_avatarRoot != null && !IsProtectedRootAnimatorElement(el))
+                if (disabledRoot)
+                {
+                    GUILayout.Label(new GUIContent("[Root保護]", "RootのAnimatorカーブは破損防止のため保護されています。"), MissingBadgeStyle, GUILayout.Width(64f));
+                }
+                else if (_avatarRoot != null && !IsProtectedRootAnimatorElement(el))
                 {
                     var st = ValidateSingleElementOnAvatar(el.Binding.path, el.Binding);
                     if (st != PathValidationState.Valid)
-                        GUILayout.Label("⚠", MissingBadgeStyle, GUILayout.Width(16f));
+                        GUILayout.Label(new GUIContent("⚠", st == PathValidationState.MissingObject ? "オブジェクトが存在しません。" : "対象のコンポーネントまたはシェイプキーが見つかりません。"), MissingBadgeStyle, GUILayout.Width(16f));
                     else
-                        GUILayout.Label("✓", ValidBadgeStyle, GUILayout.Width(14f));
+                        GUILayout.Label(new GUIContent("✓", "基準アバター上で有効です。"), ValidBadgeStyle, GUILayout.Width(14f));
                 }
 
                 string pathDisp = string.IsNullOrEmpty(el.Binding.path) ? "(Root)" : el.Binding.path;
@@ -841,10 +1033,28 @@ public class AnimationPathAdjuster : EditorWindow
                 if (curChecked)
                 {
                     string previewNew = ComputePreviewPath(el.Binding.path);
-                    if (!string.Equals(previewNew, el.Binding.path, StringComparison.Ordinal))
+                    if (!string.Equals(previewNew, el.Binding.path ?? "", StringComparison.Ordinal))
                     {
                         string newDisp = string.IsNullOrEmpty(previewNew) ? "(Root)" : previewNew;
-                        GUILayout.Label($"→ {newDisp}", PreviewArrowStyle, GUILayout.MaxWidth(175f));
+                        string statusSuffix = "";
+                        string statusHint = "";
+                        GUIStyle arrowStyle = PreviewArrowStyle;
+                        if (_avatarRoot != null)
+                        {
+                            var afterSt = ValidateSingleElementOnAvatar(previewNew, el.Binding);
+                            if (afterSt == PathValidationState.Valid)
+                            {
+                                statusSuffix = " ✓";
+                                statusHint = "\n(変更後パスは基準アバター上で有効です)";
+                            }
+                            else
+                            {
+                                statusSuffix = " ⚠";
+                                statusHint = "\n(注意: 変更後パスは基準アバター上で見つかりません)";
+                                arrowStyle = MissingBadgeStyle;
+                            }
+                        }
+                        GUILayout.Label(new GUIContent($"→ {newDisp}{statusSuffix}", $"変更後パス: {newDisp}{statusHint}"), arrowStyle, GUILayout.MaxWidth(185f));
                     }
                 }
 
@@ -969,11 +1179,24 @@ public class AnimationPathAdjuster : EditorWindow
     private void DrawRuleSetDirectPath()
     {
         EditorGUI.BeginChangeCheck();
-        _directTargetPathText = EditorGUILayout.TextField(
-            new GUIContent("変更後のパス", "選択したすべての要素のパスをこのパスへ直接書き換えます（例: Meshes/Body）。"),
-            _directTargetPathText);
+        _directTargetIsRoot = EditorGUILayout.ToggleLeft(
+            new GUIContent("ルート直下 (空パス) に設定する", "チェックすると選択中の要素をすべてルート直下（空パス）へ書き換えます。"),
+            _directTargetIsRoot);
         if (EditorGUI.EndChangeCheck())
             _useAutoDetectedMap = false;
+
+        using (new EditorGUI.DisabledScope(_directTargetIsRoot))
+        {
+            EditorGUI.BeginChangeCheck();
+            string nextDirectText = EditorGUILayout.TextField(
+                new GUIContent("変更後のパス", "選択したすべての要素のパスをこのパスへ直接書き換えます（例: Meshes/Body）。"),
+                _directTargetIsRoot ? "(Root / 空パス)" : _directTargetPathText);
+            if (EditorGUI.EndChangeCheck() && !_directTargetIsRoot)
+            {
+                _directTargetPathText = nextDirectText;
+                _useAutoDetectedMap = false;
+            }
+        }
 
         EditorGUI.BeginChangeCheck();
         var nextTargetTf = (Transform)EditorGUILayout.ObjectField(
@@ -994,16 +1217,26 @@ public class AnimationPathAdjuster : EditorWindow
 
     private void DrawRuleStripParent()
     {
+        bool hasPrefix = !string.IsNullOrWhiteSpace(_stripPrefixText);
+
         EditorGUI.BeginChangeCheck();
-        _stripDepthCount = EditorGUILayout.IntSlider(
-            new GUIContent("先頭から削る階層数", "例: 1 にすると「○○/Body」→「Body」のように親階層を1つ外します。"),
-            _stripDepthCount, 1, 8);
+        using (new EditorGUI.DisabledScope(hasPrefix))
+        {
+            _stripDepthCount = EditorGUILayout.IntSlider(
+                new GUIContent("先頭から削る階層数", "例: 1 にすると「○○/Body」→「Body」のように親階層を1つ外します（特定プレフィックス指定時は無効）。"),
+                _stripDepthCount, 1, 8);
+        }
 
         _stripPrefixText = EditorGUILayout.TextField(
             new GUIContent("特定プレフィックスのみ削る (任意)", "指定した場合はこの親パスで始まる要素のみ先頭を削ります（空欄なら選択中の全要素から指定階層数を削ります）。"),
             _stripPrefixText);
         if (EditorGUI.EndChangeCheck())
             _useAutoDetectedMap = false;
+
+        if (hasPrefix)
+        {
+            EditorGUILayout.LabelField("※特定プレフィックス指定中のため、階層数スライダーの代わりに一致する先頭パスを削ります。", WrapMiniStyle);
+        }
     }
 
     private void DrawRuleFindAndReplace()
@@ -1028,15 +1261,11 @@ public class AnimationPathAdjuster : EditorWindow
     //  ④ 保存オプション＆実行セクション
     // ─────────────────────────────────────────────────────────
 
-    private bool DrawSaveAndExecuteSection()
+    private bool DrawSaveAndExecuteSection(ref bool triggerPickCopyFolder)
     {
         bool trigger = false;
 
-        CountPendingChanges(
-            out int affectedClipCount,
-            out int affectedCurveCount,
-            out int collisionCount,
-            out bool anyReadOnlyClipAffected);
+        var summary = BuildPendingChangeSummary();
 
         EditorGUILayout.LabelField("④ 保存方法と実行", EditorStyles.boldLabel);
 
@@ -1047,6 +1276,9 @@ public class AnimationPathAdjuster : EditorWindow
                 "元の .anim を直接更新（Undo対応）",
                 "別フォルダに .anim を複製して保存"
             }, GUILayout.Height(23f));
+
+            bool copyFolderValid = true;
+            string copyFolderError = null;
 
             if (_saveOutputMode == SaveOutputMode.DuplicateToFolder)
             {
@@ -1063,53 +1295,90 @@ public class AnimationPathAdjuster : EditorWindow
 
                     if (GUILayout.Button("参照", GUILayout.Width(44f)))
                     {
-                        string init = Directory.Exists(dispFolder) ? dispFolder : "Assets";
-                        string picked = EditorUtility.OpenFolderPanel("複製先フォルダを選択", init, "");
-                        if (!string.IsNullOrEmpty(picked))
-                        {
-                            string rel = ToAssetsRelativePath(picked);
-                            if (!string.IsNullOrEmpty(rel))
-                                _copySaveFolder = rel;
-                            else
-                                SetStatus("プロジェクトの Assets フォルダ配下を選択してください。", MessageType.Warning);
-                        }
+                        triggerPickCopyFolder = true;
                     }
 
                     if (!string.IsNullOrEmpty(_copySaveFolder) && GUILayout.Button("自動", GUILayout.Width(42f)))
                         _copySaveFolder = "";
                 }
+
+                copyFolderValid = ValidateCopySaveFolder(dispFolder, out copyFolderError);
+                if (!copyFolderValid)
+                {
+                    EditorGUILayout.Space(2f);
+                    EditorGUILayout.HelpBox(copyFolderError, MessageType.Error);
+                }
             }
-            else if (anyReadOnlyClipAffected)
+            else if (summary.AnyReadOnlyClipAffected)
             {
                 EditorGUILayout.Space(3f);
                 EditorGUILayout.HelpBox(
-                    "変更対象に読み取り専用のクリップ（FBX内包クリップや Packages 配下）が含まれています。\n" +
-                    "「別フォルダに .anim を複製して保存」へ切り替えると出力できます。",
+                    "変更対象に読み取り専用または埋め込みクリップ（FBX内包・Controller内包・Packages配下・OS読取専用等）が含まれています。\n" +
+                    "「別フォルダに .anim を複製して保存」へ切り替えるか、①で該当クリップを無効にすると実行できます。",
                     MessageType.Warning);
             }
 
-            if (collisionCount > 0)
+            if (summary.CollisionCount > 0)
+            {
+                EditorGUILayout.Space(3f);
+                var sb = new StringBuilder();
+                sb.Append($"変更後、同一クリップ内で同じパス・同じプロパティ名のカーブが {summary.CollisionCount} 件重複します（変更元のカーブで上書きされ、実行前に確認ダイアログが表示されます）。");
+                if (summary.CollisionExamples.Count > 0)
+                {
+                    sb.Append("\n例: ");
+                    sb.Append(string.Join(", ", summary.CollisionExamples));
+                }
+                EditorGUILayout.HelpBox(sb.ToString(), MessageType.Warning);
+            }
+
+            if (summary.MovingNonEmptyToRootCount > 0 && !(_editRuleMode == EditRuleMode.SetDirectPath && _directTargetIsRoot))
             {
                 EditorGUILayout.Space(3f);
                 EditorGUILayout.HelpBox(
-                    $"変更後、同一クリップ内で同じパス・同じプロパティ名のカーブが {collisionCount} 件重複します（変更元のカーブで上書きされます）。",
+                    $"{summary.MovingNonEmptyToRootCount} 件の要素がルート直下（空パス）へ変更されます。意図した変更かプレビューをご確認ください。",
                     MessageType.Warning);
             }
 
             EditorGUILayout.Space(5f);
 
             EditorGUILayout.LabelField(
-                $"変更予定プレビュー: {affectedClipCount} 個の .anim ファイル / 計 {affectedCurveCount} 個のアニメーション要素",
+                $"変更予定プレビュー: {summary.AffectedClipCount} 個の .anim ファイル / 計 {summary.AffectedCurveCount} 個のアニメーション要素",
                 EditorStyles.boldLabel);
 
-            bool canRun = affectedCurveCount > 0
-                          && !(_saveOutputMode == SaveOutputMode.OverwriteInPlace && anyReadOnlyClipAffected);
+            // 変更前後のパス差分サマリー (Before -> After)
+            if (summary.PathDiffs.Count > 0)
+            {
+                _foldDiffPreview = EditorGUILayout.Foldout(_foldDiffPreview, $"変更前後パス一覧 ({summary.PathDiffs.Count} パターン)", true);
+                if (_foldDiffPreview)
+                {
+                    float diffH = Mathf.Clamp(summary.PathDiffs.Count * 19f + 6f, 26f, 110f);
+                    _scrollDiffPreview = EditorGUILayout.BeginScrollView(_scrollDiffPreview, "box", GUILayout.Height(diffH));
+                    foreach (var diff in summary.PathDiffs)
+                    {
+                        using (new EditorGUILayout.HorizontalScope())
+                        {
+                            string oldDisp = string.IsNullOrEmpty(diff.OldPath) ? "(Root)" : diff.OldPath;
+                            string newDisp = string.IsNullOrEmpty(diff.NewPath) ? "(Root)" : diff.NewPath;
+                            EditorGUILayout.LabelField(new GUIContent(oldDisp, oldDisp), EditorStyles.miniLabel, GUILayout.MinWidth(80f), GUILayout.ExpandWidth(true));
+                            EditorGUILayout.LabelField(new GUIContent($"→ {newDisp}", $"変更後: {newDisp}"), PreviewArrowStyle, GUILayout.MinWidth(90f), GUILayout.ExpandWidth(true));
+                            GUILayout.Label($"{diff.CurveCount}要素", BadgeRightStyle, GUILayout.Width(52f));
+                        }
+                    }
+                    EditorGUILayout.EndScrollView();
+                }
+            }
+
+            EditorGUILayout.Space(3f);
+
+            bool canRun = summary.AffectedCurveCount > 0
+                          && !(_saveOutputMode == SaveOutputMode.OverwriteInPlace && summary.AnyReadOnlyClipAffected)
+                          && (_saveOutputMode != SaveOutputMode.DuplicateToFolder || copyFolderValid);
 
             using (new EditorGUI.DisabledScope(!canRun))
             {
                 string btnText = _saveOutputMode == SaveOutputMode.OverwriteInPlace
-                    ? $"選択した {affectedCurveCount} 要素のパスを一括変更する"
-                    : $"パス変更済みの .anim ({affectedClipCount} 件) を複製作成する";
+                    ? $"選択した {summary.AffectedCurveCount} 要素のパスを一括変更する"
+                    : $"パス変更済みの .anim ({summary.AffectedClipCount} 件) を複製作成する";
 
                 if (GUILayout.Button(btnText, ExecuteButtonStyle, GUILayout.Height(36f)))
                 {
@@ -1119,6 +1388,22 @@ public class AnimationPathAdjuster : EditorWindow
         }
 
         return trigger;
+    }
+
+    private void PickCopySaveFolderWithDialog()
+    {
+        string autoFolder = DetermineDefaultCopySaveFolder();
+        string dispFolder = string.IsNullOrEmpty(_copySaveFolder) ? autoFolder : _copySaveFolder;
+        string init = Directory.Exists(dispFolder) ? dispFolder : "Assets";
+        string picked = EditorUtility.OpenFolderPanel("複製先フォルダを選択", init, "");
+        if (!string.IsNullOrEmpty(picked))
+        {
+            string rel = ToAssetsRelativePath(picked);
+            if (!string.IsNullOrEmpty(rel))
+                _copySaveFolder = rel;
+            else
+                SetStatus("プロジェクトの Assets フォルダ配下を選択してください。", MessageType.Warning);
+        }
     }
 
     private void DrawResultsSection()
@@ -1134,13 +1419,18 @@ public class AnimationPathAdjuster : EditorWindow
             {
                 using (new EditorGUILayout.HorizontalScope())
                 {
+                    bool exists = r.OutputClip != null;
                     Texture icon = EditorGUIUtility.ObjectContent(r.OutputClip, typeof(AnimationClip)).image;
-                    if (GUILayout.Button(new GUIContent(" " + r.ClipName, icon, r.AssetPath), RowLabelButtonStyle, GUILayout.ExpandWidth(true), GUILayout.Height(19f)))
+                    string label = exists ? " " + r.ClipName : " " + r.ClipName + " (削除済み)";
+                    using (new EditorGUI.DisabledScope(!exists))
                     {
-                        if (r.OutputClip != null)
+                        if (GUILayout.Button(new GUIContent(label, icon, r.AssetPath), RowLabelButtonStyle, GUILayout.ExpandWidth(true), GUILayout.Height(19f)))
                         {
-                            EditorGUIUtility.PingObject(r.OutputClip);
-                            Selection.activeObject = r.OutputClip;
+                            if (r.OutputClip != null)
+                            {
+                                EditorGUIUtility.PingObject(r.OutputClip);
+                                Selection.activeObject = r.OutputClip;
+                            }
                         }
                     }
 
@@ -1169,12 +1459,17 @@ public class AnimationPathAdjuster : EditorWindow
                 added += AddAssetOrContainer(obj);
         }
 
-        // DeepAssets で選択フォルダ配下の AnimationClip も確実に拾う
+        // DeepAssets で選択フォルダ配下のスタンドアロン .anim も確実に拾う（フォルダ選択時にFBX内包クリップを混入させない）
         var deepClips = Selection.GetFiltered<AnimationClip>(SelectionMode.DeepAssets);
         if (deepClips != null)
         {
             foreach (var c in deepClips)
-                added += AddSingleClip(c);
+            {
+                if (c == null) continue;
+                string p = AssetDatabase.GetAssetPath(c);
+                if (!string.IsNullOrEmpty(p) && p.EndsWith(".anim", StringComparison.OrdinalIgnoreCase) && AssetDatabase.IsMainAsset(c))
+                    added += AddSingleClip(c);
+            }
         }
 
         ScanAllClips(preserveSelection: !wasEmpty);
@@ -1230,54 +1525,99 @@ public class AnimationPathAdjuster : EditorWindow
             return count;
         }
 
+        // FBX 等のモデルアセットが直接ドロップ/選択された場合は内包アニメーションクリップを読み取り専用として登録
+        if (!string.IsNullOrEmpty(path) && AssetImporter.GetAtPath(path) is ModelImporter)
+        {
+            int count = 0;
+            var subAssets = AssetDatabase.LoadAllAssetRepresentationsAtPath(path);
+            if (subAssets != null)
+            {
+                foreach (var sub in subAssets)
+                {
+                    if (sub is AnimationClip embeddedClip)
+                        count += AddSingleClip(embeddedClip);
+                }
+            }
+            return count;
+        }
+
         return 0;
     }
 
     private int AddSingleClip(AnimationClip clip)
     {
         if (clip == null) return 0;
-        if (clip.name.StartsWith("__preview__", StringComparison.OrdinalIgnoreCase)) return 0;
+        if ((clip.name ?? "").StartsWith("__preview__", StringComparison.OrdinalIgnoreCase)) return 0;
         if (_clips.Any(x => x != null && x.Clip == clip)) return 0;
 
         string assetPath = AssetDatabase.GetAssetPath(clip);
-        bool isEditableAnim = !string.IsNullOrEmpty(assetPath)
-                              && assetPath.StartsWith("Assets/", StringComparison.Ordinal)
-                              && assetPath.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)
-                              && AssetDatabase.IsMainAsset(clip);
+        bool isReadOnly = IsClipReadOnly(clip, assetPath);
 
         _clips.Add(new ClipEntry
         {
             Clip = clip,
             Enabled = true,
-            IsReadOnly = !isEditableAnim,
+            IsReadOnly = isReadOnly,
             AssetPath = assetPath
         });
         return 1;
     }
 
+    private static bool IsClipReadOnly(AnimationClip clip, string assetPath)
+    {
+        if (clip == null) return true;
+        if (string.IsNullOrEmpty(assetPath)) return true;
+        if (!assetPath.StartsWith("Assets/", StringComparison.Ordinal)) return true;
+        if (!assetPath.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!AssetDatabase.IsMainAsset(clip)) return true;
+        if ((clip.hideFlags & HideFlags.NotEditable) != 0) return true;
+
+        try
+        {
+            string projectRoot = Directory.GetParent(Application.dataPath)?.FullName;
+            if (!string.IsNullOrEmpty(projectRoot))
+            {
+                string fullPath = Path.Combine(projectRoot, assetPath);
+                if (File.Exists(fullPath) && (File.GetAttributes(fullPath) & FileAttributes.ReadOnly) != 0)
+                    return true;
+            }
+        }
+        catch
+        {
+            // ファイル属性の取得失敗時は Unity 側判定を優先
+        }
+
+        return false;
+    }
+
     private static List<AnimationClip> CollectClipsFromAnimatorController(AnimatorController controller)
     {
         var result = new List<AnimationClip>();
-        var seen = new HashSet<AnimationClip>();
-        if (controller == null) return result;
+        var seenClips = new HashSet<AnimationClip>();
+        var visitedStateMachines = new HashSet<AnimatorStateMachine>();
+        var visitedBlendTrees = new HashSet<BlendTree>();
+        if (controller == null || controller.layers == null) return result;
 
         void AddMotionClips(Motion m)
         {
             if (m == null) return;
             if (m is AnimationClip ac)
             {
-                if (seen.Add(ac)) result.Add(ac);
+                if (seenClips.Add(ac)) result.Add(ac);
             }
-            else if (m is BlendTree bt && bt.children != null)
+            else if (m is BlendTree bt)
             {
-                foreach (var ch in bt.children)
+                if (!visitedBlendTrees.Add(bt)) return;
+                var children = bt.children;
+                if (children == null) return;
+                foreach (var ch in children)
                     AddMotionClips(ch.motion);
             }
         }
 
         void WalkStateMachine(AnimatorStateMachine sm)
         {
-            if (sm == null) return;
+            if (sm == null || !visitedStateMachines.Add(sm)) return;
             if (sm.states != null)
             {
                 foreach (var st in sm.states)
@@ -1291,7 +1631,10 @@ public class AnimationPathAdjuster : EditorWindow
         }
 
         foreach (var layer in controller.layers)
-            WalkStateMachine(layer.stateMachine);
+        {
+            if (layer != null)
+                WalkStateMachine(layer.stateMachine);
+        }
 
         return result;
     }
@@ -1301,10 +1644,11 @@ public class AnimationPathAdjuster : EditorWindow
         _needsRescan = false;
         _clips.RemoveAll(c => c == null || c.Clip == null);
 
-        // 以前の選択状態を記憶
+        // 以前の選択状態を記憶（全解除状態も正しく引き継ぐため未選択側も記録）
         var prevSelectedPaths = new HashSet<string>(StringComparer.Ordinal);
         var prevUnselectedPaths = new HashSet<string>(StringComparer.Ordinal);
         var prevSelectedElemKeys = new HashSet<string>(StringComparer.Ordinal);
+        var prevUnselectedElemKeys = new HashSet<string>(StringComparer.Ordinal);
 
         if (preserveSelection)
         {
@@ -1315,12 +1659,15 @@ public class AnimationPathAdjuster : EditorWindow
             }
             foreach (var el in _allElements)
             {
-                if (el.Selected)
-                    prevSelectedElemKeys.Add(MakeElementSelectionKey(el));
+                if (el == null || el.Clip == null) continue;
+                string key = MakeElementSelectionKey(el);
+                if (el.Selected) prevSelectedElemKeys.Add(key);
+                else prevUnselectedElemKeys.Add(key);
             }
         }
 
         _allElements.Clear();
+        _hasAnyRootAnimatorBinding = false;
         int globalId = 0;
 
         for (int ci = 0; ci < _clips.Count; ci++)
@@ -1330,56 +1677,75 @@ public class AnimationPathAdjuster : EditorWindow
 
             string assetPath = AssetDatabase.GetAssetPath(ce.Clip);
             ce.AssetPath = assetPath;
-            ce.IsReadOnly = string.IsNullOrEmpty(assetPath)
-                            || !assetPath.StartsWith("Assets/", StringComparison.Ordinal)
-                            || !assetPath.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)
-                            || !AssetDatabase.IsMainAsset(ce.Clip);
+            ce.IsReadOnly = IsClipReadOnly(ce.Clip, assetPath);
 
             // 1. Float Curves
             EditorCurveBinding[] floatBindings = AnimationUtility.GetCurveBindings(ce.Clip);
-            foreach (var b in floatBindings)
+            if (floatBindings != null)
             {
-                AnimationCurve curve = AnimationUtility.GetEditorCurve(ce.Clip, b);
-                int keys = curve != null && curve.keys != null ? curve.keys.Length : 0;
-                var entry = new CurveElementEntry
+                foreach (var b in floatBindings)
                 {
-                    GlobalId = globalId++,
-                    ClipEntryIndex = ci,
-                    Clip = ce.Clip,
-                    Binding = b,
-                    IsObjectReference = false,
-                    KeyCount = keys,
-                    Category = ClassifyBinding(b, false),
-                    FriendlyPropertyLabel = FormatFriendlyProperty(b, false)
-                };
-                bool defaultSel = !IsProtectedRootAnimatorElement(entry);
-                entry.Selected = preserveSelection && prevSelectedElemKeys.Count > 0
-                    ? prevSelectedElemKeys.Contains(MakeElementSelectionKey(entry))
-                    : defaultSel;
-                _allElements.Add(entry);
+                    AnimationCurve curve = AnimationUtility.GetEditorCurve(ce.Clip, b);
+                    int keys = curve != null && curve.keys != null ? curve.keys.Length : 0;
+                    var entry = new CurveElementEntry
+                    {
+                        GlobalId = globalId++,
+                        ClipEntryIndex = ci,
+                        Clip = ce.Clip,
+                        Binding = b,
+                        IsObjectReference = false,
+                        KeyCount = keys,
+                        Category = ClassifyBinding(b, false),
+                        FriendlyPropertyLabel = FormatFriendlyProperty(b, false)
+                    };
+                    bool isProtectedRoot = IsProtectedRootAnimatorElement(entry);
+                    if (isProtectedRoot) _hasAnyRootAnimatorBinding = true;
+
+                    bool defaultSel = !isProtectedRoot;
+                    string key = MakeElementSelectionKey(entry);
+                    if (preserveSelection && prevSelectedElemKeys.Contains(key))
+                        entry.Selected = true;
+                    else if (preserveSelection && prevUnselectedElemKeys.Contains(key))
+                        entry.Selected = false;
+                    else
+                        entry.Selected = defaultSel;
+
+                    _allElements.Add(entry);
+                }
             }
 
             // 2. Object Reference Curves (Material差し替え等)
             EditorCurveBinding[] objBindings = AnimationUtility.GetObjectReferenceCurveBindings(ce.Clip);
-            foreach (var b in objBindings)
+            if (objBindings != null)
             {
-                ObjectReferenceKeyframe[] keys = AnimationUtility.GetObjectReferenceCurve(ce.Clip, b);
-                var entry = new CurveElementEntry
+                foreach (var b in objBindings)
                 {
-                    GlobalId = globalId++,
-                    ClipEntryIndex = ci,
-                    Clip = ce.Clip,
-                    Binding = b,
-                    IsObjectReference = true,
-                    KeyCount = keys != null ? keys.Length : 0,
-                    Category = ClassifyBinding(b, true),
-                    FriendlyPropertyLabel = FormatFriendlyProperty(b, true)
-                };
-                bool defaultSel = !IsProtectedRootAnimatorElement(entry);
-                entry.Selected = preserveSelection && prevSelectedElemKeys.Count > 0
-                    ? prevSelectedElemKeys.Contains(MakeElementSelectionKey(entry))
-                    : defaultSel;
-                _allElements.Add(entry);
+                    ObjectReferenceKeyframe[] keys = AnimationUtility.GetObjectReferenceCurve(ce.Clip, b);
+                    var entry = new CurveElementEntry
+                    {
+                        GlobalId = globalId++,
+                        ClipEntryIndex = ci,
+                        Clip = ce.Clip,
+                        Binding = b,
+                        IsObjectReference = true,
+                        KeyCount = keys != null ? keys.Length : 0,
+                        Category = ClassifyBinding(b, true),
+                        FriendlyPropertyLabel = FormatFriendlyProperty(b, true)
+                    };
+                    bool isProtectedRoot = IsProtectedRootAnimatorElement(entry);
+                    if (isProtectedRoot) _hasAnyRootAnimatorBinding = true;
+
+                    bool defaultSel = !isProtectedRoot;
+                    string key = MakeElementSelectionKey(entry);
+                    if (preserveSelection && prevSelectedElemKeys.Contains(key))
+                        entry.Selected = true;
+                    else if (preserveSelection && prevUnselectedElemKeys.Contains(key))
+                        entry.Selected = false;
+                    else
+                        entry.Selected = defaultSel;
+
+                    _allElements.Add(entry);
+                }
             }
         }
 
@@ -1464,9 +1830,23 @@ public class AnimationPathAdjuster : EditorWindow
         }
     }
 
+    private void SyncElementSelectionToPathGroups()
+    {
+        foreach (var grp in _pathGroups)
+        {
+            if (grp.IsRootAnimatorCurveOnly && !_includeRootAnimatorBindings)
+            {
+                grp.Selected = false;
+                continue;
+            }
+            grp.Selected = grp.Elements.Any(e => e.Selected && (!IsProtectedRootAnimatorElement(e) || _includeRootAnimatorBindings));
+        }
+    }
+
     private static string MakeElementSelectionKey(CurveElementEntry e)
     {
-        return $"{e.Clip.GetInstanceID()}|{e.IsObjectReference}|{e.Binding.path}|{e.Binding.type?.FullName}|{e.Binding.propertyName}";
+        int clipId = e.Clip != null ? e.Clip.GetInstanceID() : 0;
+        return $"{clipId}|{e.IsObjectReference}|{e.Binding.path ?? ""}|{e.Binding.type?.FullName}|{e.Binding.propertyName ?? ""}";
     }
 
     private static bool IsProtectedRootAnimatorElement(CurveElementEntry e)
@@ -1511,6 +1891,11 @@ public class AnimationPathAdjuster : EditorWindow
     //  表示フィルタ・Shift範囲選択ヘルパー
     // ─────────────────────────────────────────────────────────
 
+    private static bool ContainsIgnoreCase(string source, string query)
+    {
+        return !string.IsNullOrEmpty(source) && source.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
     private List<PathGroupEntry> GetVisiblePathGroups()
     {
         if (string.IsNullOrWhiteSpace(_searchFilter))
@@ -1518,9 +1903,9 @@ public class AnimationPathAdjuster : EditorWindow
 
         string q = _searchFilter.Trim();
         return _pathGroups.Where(g =>
-            g.Path.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
-            g.Elements.Any(e => e.FriendlyPropertyLabel.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                e.Binding.propertyName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)).ToList();
+            ContainsIgnoreCase(g.Path, q) ||
+            g.Elements.Any(e => ContainsIgnoreCase(e.FriendlyPropertyLabel, q) ||
+                                ContainsIgnoreCase(e.Binding.propertyName, q))).ToList();
     }
 
     private List<CurveElementEntry> GetVisibleIndividualElements()
@@ -1537,10 +1922,10 @@ public class AnimationPathAdjuster : EditorWindow
                 continue;
             if (!string.IsNullOrEmpty(q))
             {
-                bool match = el.Binding.path.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
-                             || el.FriendlyPropertyLabel.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
-                             || el.Binding.propertyName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
-                             || (el.Clip != null && el.Clip.name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+                bool match = ContainsIgnoreCase(el.Binding.path, q)
+                             || ContainsIgnoreCase(el.FriendlyPropertyLabel, q)
+                             || ContainsIgnoreCase(el.Binding.propertyName, q)
+                             || (el.Clip != null && ContainsIgnoreCase(el.Clip.name, q));
                 if (!match) continue;
             }
             list.Add(el);
@@ -1550,6 +1935,7 @@ public class AnimationPathAdjuster : EditorWindow
 
     private void ApplyRangeOrSingleTogglePathGroups(List<PathGroupEntry> visible, int clickedIndex, bool targetValue)
     {
+        if (visible == null || clickedIndex < 0 || clickedIndex >= visible.Count) return;
         bool shift = Event.current != null && Event.current.shift;
         if (shift && _lastClickedPathIndex >= 0 && _lastClickedPathIndex < visible.Count)
         {
@@ -1570,6 +1956,7 @@ public class AnimationPathAdjuster : EditorWindow
 
     private void ApplyRangeOrSingleToggleElements(List<CurveElementEntry> visible, int clickedIndex, bool targetValue)
     {
+        if (visible == null || clickedIndex < 0 || clickedIndex >= visible.Count) return;
         bool shift = Event.current != null && Event.current.shift;
         if (shift && _lastClickedElementVisibleIndex >= 0 && _lastClickedElementVisibleIndex < visible.Count)
         {
@@ -1621,6 +2008,15 @@ public class AnimationPathAdjuster : EditorWindow
                 _avatarRoot = targetTf.root;
         }
 
+        if (_avatarRoot != null && targetTf == _avatarRoot)
+        {
+            _directTargetIsRoot = true;
+            _directTargetPathText = "";
+            SetStatus($"基準アバターRoot「{_avatarRoot.name}」自身（ルート直下 / 空パス）を移動先としてセットしました。", MessageType.Info);
+            return;
+        }
+
+        _directTargetIsRoot = false;
         if (_avatarRoot != null && targetTf.IsChildOf(_avatarRoot))
         {
             _directTargetPathText = AnimationUtility.CalculateTransformPath(targetTf, _avatarRoot);
@@ -1637,19 +2033,26 @@ public class AnimationPathAdjuster : EditorWindow
     {
         if (droppedTf == null) return;
 
-        if (_avatarRoot == null || !droppedTf.IsChildOf(_avatarRoot))
+        if (_avatarRoot == null || (!droppedTf.IsChildOf(_avatarRoot) && droppedTf != _avatarRoot))
         {
             Animator parentAnim = droppedTf.GetComponentInParent<Animator>();
             if (parentAnim != null && parentAnim.transform != droppedTf)
                 _avatarRoot = parentAnim.transform;
         }
 
-        if (_avatarRoot != null && droppedTf.IsChildOf(_avatarRoot) && droppedTf != _avatarRoot)
+        if (_avatarRoot != null && droppedTf == _avatarRoot)
+        {
+            SetStatus("基準アバターRoot自身ではなく、追加したい親階層オブジェクトをドロップしてください。", MessageType.Warning);
+            return;
+        }
+
+        if (_avatarRoot != null && droppedTf.IsChildOf(_avatarRoot))
         {
             string fullRel = AnimationUtility.CalculateTransformPath(droppedTf, _avatarRoot);
             // もしドロップされたオブジェクトが現在選択中の末尾名（例: Body）自身なら、その親パス部分だけを抽出！
             string leafName = droppedTf.name;
-            bool matchesExistingLeaf = _pathGroups.Any(g => g.Selected && GetLeafSegment(g.Path) == leafName);
+            HashSet<int> targetedIds = CollectTargetedElementGlobalIds();
+            bool matchesExistingLeaf = _allElements.Any(e => targetedIds.Contains(e.GlobalId) && GetLeafSegment(e.Binding.path) == leafName);
             if (matchesExistingLeaf && fullRel.Contains("/"))
             {
                 int lastSlash = fullRel.LastIndexOf('/');
@@ -1664,6 +2067,7 @@ public class AnimationPathAdjuster : EditorWindow
         else
         {
             _prependFolderText = droppedTf.name;
+            SetStatus($"追加する親階層 `{_prependFolderText}` を自動入力しました。", MessageType.Info);
         }
     }
 
@@ -1726,7 +2130,7 @@ public class AnimationPathAdjuster : EditorWindow
         _autoDetectedPathMap.Clear();
         Transform[] allDescendants = _avatarRoot.GetComponentsInChildren<Transform>(true);
 
-        int resolvedCount = 0;
+        var resolvedGroups = new HashSet<PathGroupEntry>();
         foreach (var grp in _pathGroups)
         {
             if (string.IsNullOrEmpty(grp.Path) || grp.IsRootAnimatorCurveOnly)
@@ -1737,6 +2141,7 @@ public class AnimationPathAdjuster : EditorWindow
                 continue;
 
             string leaf = GetLeafSegment(grp.Path);
+            string[] origSegments = NormalizeSlashesOnly(grp.Path).Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
             Transform bestMatch = null;
             int bestScore = -1;
 
@@ -1753,9 +2158,13 @@ public class AnimationPathAdjuster : EditorWindow
                 }
 
                 if (grp.Elements.Count > 0 && matchedElements == grp.Elements.Count)
-                    score += 100;
+                    score += 1000;
                 else if (matchedElements > 0)
-                    score += 30 + matchedElements;
+                    score += 100 + matchedElements * 10;
+
+                // 同名オブジェクトが複数ある場合、親階層セグメントの一致数をタイブレーカーに加点
+                string candidateRel = AnimationUtility.CalculateTransformPath(tf, _avatarRoot);
+                score += ComputeParentSegmentSimilarity(origSegments, candidateRel);
 
                 if (score > bestScore)
                 {
@@ -1770,24 +2179,50 @@ public class AnimationPathAdjuster : EditorWindow
                 if (!string.Equals(relPath, grp.Path, StringComparison.Ordinal))
                 {
                     _autoDetectedPathMap[grp.Path] = relPath;
-                    grp.Selected = true;
-                    resolvedCount++;
+                    resolvedGroups.Add(grp);
                 }
             }
         }
 
-        if (resolvedCount > 0)
+        if (resolvedGroups.Count > 0)
         {
             _useAutoDetectedMap = true;
+            foreach (var grp in _pathGroups)
+                grp.Selected = resolvedGroups.Contains(grp);
+
             if (_selectionMode == SelectionViewMode.ByIndividualElement)
                 SyncPathGroupSelectionToElements();
-            SetStatus($"アバター階層から {resolvedCount} 件の移動先パスを自動検出しました！プレビューを確認して実行ボタンを押してください。", MessageType.Info);
+            SetStatus($"アバター階層から {resolvedGroups.Count} 件の移動先パスを自動検出しました！プレビューを確認して実行ボタンを押してください。", MessageType.Info);
         }
         else
         {
             _useAutoDetectedMap = false;
             SetStatus("Missingパスの移動先候補がアバター階層内に見つかりませんでした（すべて既に正常か、同名オブジェクトが存在しません）。", MessageType.Info);
         }
+    }
+
+    private static int ComputeParentSegmentSimilarity(string[] origSegments, string candidateRelPath)
+    {
+        if (origSegments == null || origSegments.Length <= 1 || string.IsNullOrEmpty(candidateRelPath))
+            return 0;
+
+        string[] candSegments = candidateRelPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+        if (candSegments.Length <= 1) return 0;
+
+        int bonus = 0;
+        // 末尾の直前親から遡って一致するセグメントに加点
+        int oi = origSegments.Length - 2;
+        int ci = candSegments.Length - 2;
+        while (oi >= 0 && ci >= 0)
+        {
+            if (string.Equals(origSegments[oi], candSegments[ci], StringComparison.Ordinal))
+                bonus += 5;
+            else
+                break;
+            oi--;
+            ci--;
+        }
+        return bonus;
     }
 
     // ─────────────────────────────────────────────────────────
@@ -1798,8 +2233,13 @@ public class AnimationPathAdjuster : EditorWindow
     {
         string orig = originalPath ?? "";
 
-        if (_useAutoDetectedMap && _autoDetectedPathMap.TryGetValue(orig, out string autoMapped))
-            return NormalizeAnimPath(autoMapped);
+        // 自動探索モード時は検出済みマップのみを適用し、未検出パスへ手動ルールが誤適用されるのを防ぐ
+        if (_useAutoDetectedMap)
+        {
+            return _autoDetectedPathMap.TryGetValue(orig, out string autoMapped)
+                ? NormalizeAnimPath(autoMapped)
+                : orig;
+        }
 
         switch (_editRuleMode)
         {
@@ -1809,20 +2249,23 @@ public class AnimationPathAdjuster : EditorWindow
                 if (string.IsNullOrEmpty(prefix))
                     return orig;
 
-                if (string.IsNullOrEmpty(orig))
+                string cleanOrig = NormalizeSlashesOnly(orig);
+                if (string.IsNullOrEmpty(cleanOrig))
                     return prefix;
 
-                if (_prependInsertMode == PrependInsertMode.AtRoot || !orig.Contains("/"))
-                    return $"{prefix}/{orig}";
+                if (_prependInsertMode == PrependInsertMode.AtRoot || !cleanOrig.Contains("/"))
+                    return $"{prefix}/{cleanOrig}";
 
-                int lastSlash = orig.LastIndexOf('/');
-                string parentPart = orig.Substring(0, lastSlash);
-                string leafPart = orig.Substring(lastSlash + 1);
+                int lastSlash = cleanOrig.LastIndexOf('/');
+                string parentPart = cleanOrig.Substring(0, lastSlash);
+                string leafPart = cleanOrig.Substring(lastSlash + 1);
                 return $"{parentPart}/{prefix}/{leafPart}";
             }
 
             case EditRuleMode.SetDirectPath:
             {
+                if (_directTargetIsRoot)
+                    return "";
                 if (string.IsNullOrWhiteSpace(_directTargetPathText))
                     return orig;
                 return NormalizeAnimPath(_directTargetPathText);
@@ -1830,20 +2273,23 @@ public class AnimationPathAdjuster : EditorWindow
 
             case EditRuleMode.StripParent:
             {
-                if (string.IsNullOrEmpty(orig))
+                string cleanOrig = NormalizeSlashesOnly(orig);
+                if (string.IsNullOrEmpty(cleanOrig))
                     return orig;
 
                 string reqPrefix = NormalizeAnimPath(_stripPrefixText);
                 if (!string.IsNullOrEmpty(reqPrefix))
                 {
-                    if (string.Equals(orig, reqPrefix, StringComparison.Ordinal))
+                    if (string.Equals(cleanOrig, reqPrefix, StringComparison.Ordinal))
                         return "";
-                    if (orig.StartsWith(reqPrefix + "/", StringComparison.Ordinal))
-                        return orig.Substring(reqPrefix.Length + 1);
+                    if (cleanOrig.StartsWith(reqPrefix + "/", StringComparison.Ordinal))
+                        return cleanOrig.Substring(reqPrefix.Length + 1);
                     return orig;
                 }
 
-                string[] parts = orig.Split('/');
+                string[] parts = cleanOrig.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length <= 1)
+                    return orig;
                 if (_stripDepthCount >= parts.Length)
                     return parts[parts.Length - 1]; // オブジェクト名自体は残す安全設計
                 return string.Join("/", parts.Skip(_stripDepthCount));
@@ -1856,25 +2302,30 @@ public class AnimationPathAdjuster : EditorWindow
 
                 string findNorm = NormalizeAnimPath(_findText);
                 string repNorm = NormalizeAnimPath(_replaceText);
+                string cleanOrig = NormalizeSlashesOnly(orig);
 
                 if (_replaceMatchMode == ReplaceMatchMode.ExactFullPath)
                 {
-                    return string.Equals(orig, findNorm, StringComparison.Ordinal) ? repNorm : orig;
+                    if (string.IsNullOrEmpty(findNorm))
+                        return orig;
+                    return string.Equals(cleanOrig, findNorm, StringComparison.Ordinal) ? repNorm : orig;
                 }
                 if (_replaceMatchMode == ReplaceMatchMode.LeadingSegment)
                 {
-                    if (string.Equals(orig, findNorm, StringComparison.Ordinal))
+                    if (string.IsNullOrEmpty(findNorm))
+                        return orig;
+                    if (string.Equals(cleanOrig, findNorm, StringComparison.Ordinal))
                         return repNorm;
-                    if (!string.IsNullOrEmpty(findNorm) && orig.StartsWith(findNorm + "/", StringComparison.Ordinal))
+                    if (cleanOrig.StartsWith(findNorm + "/", StringComparison.Ordinal))
                     {
-                        string rest = orig.Substring(findNorm.Length + 1);
+                        string rest = cleanOrig.Substring(findNorm.Length + 1);
                         return string.IsNullOrEmpty(repNorm) ? rest : $"{repNorm}/{rest}";
                     }
                     return orig;
                 }
 
                 // Substring
-                return NormalizeAnimPath(orig.Replace(_findText, _replaceText ?? ""));
+                return NormalizeSlashesOnly(orig.Replace(_findText, _replaceText ?? ""));
             }
 
             default:
@@ -1891,16 +2342,44 @@ public class AnimationPathAdjuster : EditorWindow
         return s.Trim('/');
     }
 
+    private static string NormalizeSlashesOnly(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        string s = raw.Replace('\\', '/');
+        while (s.Contains("//"))
+            s = s.Replace("//", "/");
+        return s.Trim('/');
+    }
+
     private static string GetLeafSegment(string path)
     {
-        if (string.IsNullOrEmpty(path)) return "";
-        int idx = path.LastIndexOf('/');
-        return idx >= 0 ? path.Substring(idx + 1) : path;
+        string clean = NormalizeSlashesOnly(path);
+        if (string.IsNullOrEmpty(clean)) return "";
+        int idx = clean.LastIndexOf('/');
+        return idx >= 0 ? clean.Substring(idx + 1) : clean;
     }
 
     // ─────────────────────────────────────────────────────────
     //  変更対象の集計＆2フェーズ安全な一括書き換え実行
     // ─────────────────────────────────────────────────────────
+
+    private sealed class PathDiffEntry
+    {
+        public string OldPath;
+        public string NewPath;
+        public int CurveCount;
+    }
+
+    private sealed class PendingChangeSummary
+    {
+        public int AffectedClipCount;
+        public int AffectedCurveCount;
+        public int CollisionCount;
+        public int MovingNonEmptyToRootCount;
+        public bool AnyReadOnlyClipAffected;
+        public readonly List<string> CollisionExamples = new List<string>();
+        public readonly List<PathDiffEntry> PathDiffs = new List<PathDiffEntry>();
+    }
 
     private HashSet<int> CollectTargetedElementGlobalIds()
     {
@@ -1930,54 +2409,86 @@ public class AnimationPathAdjuster : EditorWindow
         return ids;
     }
 
-    private void CountPendingChanges(
-        out int affectedClipCount,
-        out int affectedCurveCount,
-        out int collisionCount,
-        out bool anyReadOnlyClipAffected)
+    private PendingChangeSummary BuildPendingChangeSummary()
     {
-        affectedClipCount = 0;
-        affectedCurveCount = 0;
-        collisionCount = 0;
-        anyReadOnlyClipAffected = false;
-
-        if (_allElements.Count == 0) return;
+        var summary = new PendingChangeSummary();
+        if (_allElements.Count == 0) return summary;
 
         HashSet<int> targetIds = CollectTargetedElementGlobalIds();
-        if (targetIds.Count == 0) return;
+        if (targetIds.Count == 0) return summary;
 
+        var diffMap = new Dictionary<string, PathDiffEntry>(StringComparer.Ordinal);
         var byClip = _allElements.GroupBy(e => e.ClipEntryIndex);
         foreach (var clipGroup in byClip)
         {
+            if (clipGroup.Key < 0 || clipGroup.Key >= _clips.Count) continue;
+            var clipEntry = _clips[clipGroup.Key];
+            if (clipEntry == null || clipEntry.Clip == null) continue;
+
             int changedInClip = 0;
+            int clipCollisions = 0;
+            var clipCollisionSamples = new List<string>();
             var occupiedAfter = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (var el in clipGroup)
             {
-                string finalPath = el.Binding.path ?? "";
+                string origPath = el.Binding.path ?? "";
+                string finalPath = origPath;
                 if (targetIds.Contains(el.GlobalId))
                 {
-                    string candidate = ComputePreviewPath(finalPath);
-                    if (!string.Equals(candidate, finalPath, StringComparison.Ordinal))
+                    string candidate = ComputePreviewPath(origPath);
+                    if (!string.Equals(candidate, origPath, StringComparison.Ordinal))
                     {
                         finalPath = candidate;
                         changedInClip++;
+
+                        if (!string.IsNullOrEmpty(origPath) && string.IsNullOrEmpty(finalPath))
+                            summary.MovingNonEmptyToRootCount++;
+
+                        string diffKey = origPath + "\0" + finalPath;
+                        if (!diffMap.TryGetValue(diffKey, out var diff))
+                        {
+                            diff = new PathDiffEntry { OldPath = origPath, NewPath = finalPath, CurveCount = 0 };
+                            diffMap[diffKey] = diff;
+                            summary.PathDiffs.Add(diff);
+                        }
+                        diff.CurveCount++;
                     }
                 }
 
                 string sig = $"{el.IsObjectReference}|{finalPath}|{el.Binding.type?.FullName}|{el.Binding.propertyName}";
                 if (!occupiedAfter.Add(sig))
-                    collisionCount++;
+                {
+                    clipCollisions++;
+                    if (clipCollisionSamples.Count < 5)
+                    {
+                        string pathDisp = string.IsNullOrEmpty(finalPath) ? "(Root)" : finalPath;
+                        clipCollisionSamples.Add($"{clipEntry.Clip.name}:{pathDisp} ({el.Binding.propertyName})");
+                    }
+                }
             }
 
             if (changedInClip > 0)
             {
-                affectedClipCount++;
-                affectedCurveCount += changedInClip;
-                if (_clips[clipGroup.Key].IsReadOnly)
-                    anyReadOnlyClipAffected = true;
+                summary.AffectedClipCount++;
+                summary.AffectedCurveCount += changedInClip;
+                summary.CollisionCount += clipCollisions;
+                foreach (var sample in clipCollisionSamples)
+                {
+                    if (summary.CollisionExamples.Count < 5)
+                        summary.CollisionExamples.Add(sample);
+                }
+                if (clipEntry.IsReadOnly)
+                    summary.AnyReadOnlyClipAffected = true;
             }
         }
+
+        summary.PathDiffs.Sort((a, b) =>
+        {
+            int cmp = string.CompareOrdinal(a.OldPath, b.OldPath);
+            return cmp != 0 ? cmp : string.CompareOrdinal(a.NewPath, b.NewPath);
+        });
+        return summary;
     }
 
     private void ExecutePathAdjustment()
@@ -1989,18 +2500,40 @@ public class AnimationPathAdjuster : EditorWindow
             return;
         }
 
-        _results.Clear();
-
-        // クリップごとに変更対象があるものを抽出
+        // 実行直前に最新状態でターゲットクリップを検証（削除済み・読取専用化を検出）
         var clipsToProcess = new List<(ClipEntry entry, List<CurveElementEntry> elements)>();
+        bool anyMissingClip = false;
+        bool anyReadOnlyTarget = false;
+
         foreach (var grp in _allElements.GroupBy(e => e.ClipEntryIndex))
         {
+            if (grp.Key < 0 || grp.Key >= _clips.Count) continue;
+            var entry = _clips[grp.Key];
+            if (entry == null || entry.Clip == null)
+            {
+                anyMissingClip = true;
+                continue;
+            }
+
             bool hasActualChange = grp.Any(el =>
                 targetIds.Contains(el.GlobalId) &&
                 !string.Equals(ComputePreviewPath(el.Binding.path), el.Binding.path ?? "", StringComparison.Ordinal));
 
-            if (hasActualChange)
-                clipsToProcess.Add((_clips[grp.Key], grp.ToList()));
+            if (!hasActualChange) continue;
+
+            entry.AssetPath = AssetDatabase.GetAssetPath(entry.Clip);
+            entry.IsReadOnly = IsClipReadOnly(entry.Clip, entry.AssetPath);
+            if (entry.IsReadOnly)
+                anyReadOnlyTarget = true;
+
+            clipsToProcess.Add((entry, grp.ToList()));
+        }
+
+        if (anyMissingClip)
+        {
+            ScanAllClips(preserveSelection: true);
+            SetStatus("一部のアニメーションクリップが削除または無効になっていたため再スキャンしました。内容を確認して再度実行してください。", MessageType.Warning);
+            return;
         }
 
         if (clipsToProcess.Count == 0)
@@ -2009,10 +2542,59 @@ public class AnimationPathAdjuster : EditorWindow
             return;
         }
 
+        if (_saveOutputMode == SaveOutputMode.OverwriteInPlace && anyReadOnlyTarget)
+        {
+            SetStatus("変更対象に読み取り専用クリップが含まれているため直接更新できません。「別フォルダに複製して保存」を使用してください。", MessageType.Warning);
+            return;
+        }
+
+        string outFolder = null;
+        if (_saveOutputMode == SaveOutputMode.DuplicateToFolder)
+        {
+            outFolder = string.IsNullOrEmpty(_copySaveFolder)
+                ? DetermineDefaultCopySaveFolder()
+                : _copySaveFolder.Trim().Replace('\\', '/').TrimEnd('/');
+
+            if (!ValidateCopySaveFolder(outFolder, out string folderErr))
+            {
+                SetStatus(folderErr, MessageType.Error);
+                return;
+            }
+        }
+
+        // 重複衝突がある場合は実行前に確認ダイアログを表示
+        var summary = BuildPendingChangeSummary();
+        if (summary.CollisionCount > 0)
+        {
+            var dlgMsg = new StringBuilder();
+            dlgMsg.AppendLine($"変更後、同一クリップ内で同じパス・同じプロパティ名のカーブが {summary.CollisionCount} 件重複します。");
+            dlgMsg.AppendLine("重複した既存カーブは上書きされて失われます。続行しますか？");
+            if (summary.CollisionExamples.Count > 0)
+            {
+                dlgMsg.AppendLine();
+                dlgMsg.AppendLine("重複の例:");
+                foreach (var ex in summary.CollisionExamples)
+                    dlgMsg.AppendLine("・" + ex);
+            }
+
+            if (!EditorUtility.DisplayDialog("カーブ重複の確認 — Animation Path Adjuster", dlgMsg.ToString(), "上書きして続行", "キャンセル"))
+            {
+                SetStatus("カーブ重複のため処理をキャンセルしました。", MessageType.Info);
+                return;
+            }
+        }
+
+        _results.Clear();
+        _isExecuting = true;
+
         try
         {
             if (_saveOutputMode == SaveOutputMode.OverwriteInPlace)
             {
+                Undo.IncrementCurrentGroup();
+                int undoGroup = Undo.GetCurrentGroup();
+                Undo.SetCurrentGroupName("Adjust Animation Paths");
+
                 AnimationClip[] undoTargets = clipsToProcess.Select(x => x.entry.Clip).ToArray();
                 Undo.RegisterCompleteObjectUndo(undoTargets, "Adjust Animation Paths");
 
@@ -2020,7 +2602,10 @@ public class AnimationPathAdjuster : EditorWindow
                 foreach (var (entry, elemList) in clipsToProcess)
                 {
                     int updated = ApplyRemapToClipTwoPhase(entry.Clip, elemList, targetIds);
+                    if (updated <= 0) continue;
+
                     EditorUtility.SetDirty(entry.Clip);
+                    AssetDatabase.SaveAssetIfDirty(entry.Clip);
                     totalUpdatedCurves += updated;
 
                     _results.Add(new ExecutionResultItem
@@ -2033,7 +2618,7 @@ public class AnimationPathAdjuster : EditorWindow
                     });
                 }
 
-                AssetDatabase.SaveAssets();
+                Undo.CollapseUndoOperations(undoGroup);
                 UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
 
                 _useAutoDetectedMap = false;
@@ -2041,16 +2626,19 @@ public class AnimationPathAdjuster : EditorWindow
                 ScanAllClips(preserveSelection: false);
                 _foldResults = true;
 
-                SetStatus(
-                    $"完了！ {_results.Count} 個の .anim ファイル（計 {totalUpdatedCurves} 要素）のパスを一括更新しました（Ctrl+Z で元に戻せます）。",
-                    MessageType.Info);
+                if (_results.Count > 0)
+                {
+                    SetStatus(
+                        $"完了！ {_results.Count} 個の .anim ファイル（計 {totalUpdatedCurves} 要素）のパスを一括更新しました（Ctrl+Z で元に戻せます）。",
+                        MessageType.Info);
+                }
+                else
+                {
+                    SetStatus("外部変更などにより実際に更新されたカーブはありませんでした。再スキャンしました。", MessageType.Warning);
+                }
             }
             else
             {
-                string outFolder = string.IsNullOrEmpty(_copySaveFolder)
-                    ? DetermineDefaultCopySaveFolder()
-                    : _copySaveFolder.Trim().TrimEnd('/', '\\');
-
                 EnsureAssetFolderExists(outFolder);
 
                 int totalUpdatedCurves = 0;
@@ -2058,23 +2646,40 @@ public class AnimationPathAdjuster : EditorWindow
                 {
                     AnimationClip copyClip = Instantiate(entry.Clip);
                     copyClip.name = entry.Clip.name;
+                    copyClip.hideFlags = HideFlags.None;
 
-                    int updated = ApplyRemapToClipTwoPhase(copyClip, elemList, targetIds);
-                    string savePath = AssetDatabase.GenerateUniqueAssetPath($"{outFolder}/{SanitizeFileName(entry.Clip.name)}.anim");
-                    AssetDatabase.CreateAsset(copyClip, savePath);
-                    totalUpdatedCurves += updated;
-
-                    _results.Add(new ExecutionResultItem
+                    try
                     {
-                        OutputClip = copyClip,
-                        ClipName = Path.GetFileNameWithoutExtension(savePath),
-                        AssetPath = savePath,
-                        UpdatedCurveCount = updated,
-                        WasDuplicated = true
-                    });
+                        int updated = ApplyRemapToClipTwoPhase(copyClip, elemList, targetIds);
+                        if (updated <= 0)
+                        {
+                            DestroyImmediate(copyClip);
+                            continue;
+                        }
+
+                        string savePath = AssetDatabase.GenerateUniqueAssetPath($"{outFolder}/{SanitizeFileName(entry.Clip.name)}.anim");
+                        AssetDatabase.CreateAsset(copyClip, savePath);
+                        EditorUtility.SetDirty(copyClip);
+                        AssetDatabase.SaveAssetIfDirty(copyClip);
+                        totalUpdatedCurves += updated;
+
+                        _results.Add(new ExecutionResultItem
+                        {
+                            OutputClip = copyClip,
+                            ClipName = Path.GetFileNameWithoutExtension(savePath),
+                            AssetPath = savePath,
+                            UpdatedCurveCount = updated,
+                            WasDuplicated = true
+                        });
+                    }
+                    catch
+                    {
+                        if (copyClip != null && string.IsNullOrEmpty(AssetDatabase.GetAssetPath(copyClip)))
+                            DestroyImmediate(copyClip);
+                        throw;
+                    }
                 }
 
-                AssetDatabase.SaveAssets();
                 UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
                 _foldResults = true;
 
@@ -2091,6 +2696,10 @@ public class AnimationPathAdjuster : EditorWindow
             Debug.LogException(ex);
             SetStatus($"パス更新中にエラーが発生しました: {ex.Message}", MessageType.Error);
         }
+        finally
+        {
+            _isExecuting = false;
+        }
     }
 
     /// <summary>
@@ -2102,6 +2711,8 @@ public class AnimationPathAdjuster : EditorWindow
         List<CurveElementEntry> clipElements,
         HashSet<int> targetedGlobalIds)
     {
+        if (targetClip == null) return 0;
+
         var floatMoves = new List<(EditorCurveBinding oldB, EditorCurveBinding newB, AnimationCurve curve)>();
         var objRefMoves = new List<(EditorCurveBinding oldB, EditorCurveBinding newB, ObjectReferenceKeyframe[] keys)>();
 
@@ -2121,25 +2732,55 @@ public class AnimationPathAdjuster : EditorWindow
             if (el.IsObjectReference)
             {
                 ObjectReferenceKeyframe[] keys = AnimationUtility.GetObjectReferenceCurve(targetClip, el.Binding);
+                if (keys == null) continue; // 外部編集で既に削除されている場合はスキップ
                 objRefMoves.Add((el.Binding, newBinding, keys));
             }
             else
             {
                 AnimationCurve curve = AnimationUtility.GetEditorCurve(targetClip, el.Binding);
+                if (curve == null) continue; // 外部編集で既に削除されている場合はスキップ
                 floatMoves.Add((el.Binding, newBinding, curve));
             }
         }
 
         // Phase 1: 旧バインディングをすべて削除
-        foreach (var (oldB, _, _) in floatMoves)
-            AnimationUtility.SetEditorCurve(targetClip, oldB, null);
+        if (floatMoves.Count > 0)
+        {
+            var oldBindings = new EditorCurveBinding[floatMoves.Count];
+            var nullCurves = new AnimationCurve[floatMoves.Count];
+            for (int i = 0; i < floatMoves.Count; i++)
+                oldBindings[i] = floatMoves[i].oldB;
+            AnimationUtility.SetEditorCurves(targetClip, oldBindings, nullCurves);
+        }
 
         foreach (var (oldB, _, _) in objRefMoves)
             AnimationUtility.SetObjectReferenceCurve(targetClip, oldB, null);
 
-        // Phase 2: 新バインディングをすべて書き込み
-        foreach (var (_, newB, curve) in floatMoves)
-            AnimationUtility.SetEditorCurve(targetClip, newB, curve);
+        // Phase 2: 新バインディングをすべて書き込み（同一宛先重複時は後勝ちで重複排除）
+        if (floatMoves.Count > 0)
+        {
+            var dedupBindings = new List<EditorCurveBinding>(floatMoves.Count);
+            var dedupCurves = new List<AnimationCurve>(floatMoves.Count);
+            var indexByBindingKey = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            foreach (var (_, newB, curve) in floatMoves)
+            {
+                string key = $"{newB.path ?? ""}|{newB.type?.FullName}|{newB.propertyName ?? ""}";
+                if (indexByBindingKey.TryGetValue(key, out int existingIdx))
+                {
+                    dedupBindings[existingIdx] = newB;
+                    dedupCurves[existingIdx] = curve;
+                }
+                else
+                {
+                    indexByBindingKey[key] = dedupBindings.Count;
+                    dedupBindings.Add(newB);
+                    dedupCurves.Add(curve);
+                }
+            }
+
+            AnimationUtility.SetEditorCurves(targetClip, dedupBindings.ToArray(), dedupCurves.ToArray());
+        }
 
         foreach (var (_, newB, keys) in objRefMoves)
             AnimationUtility.SetObjectReferenceCurve(targetClip, newB, keys);
@@ -2165,28 +2806,76 @@ public class AnimationPathAdjuster : EditorWindow
         return DEFAULT_COPY_DIR;
     }
 
+    private static bool ValidateCopySaveFolder(string folderPath, out string errorMessage)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath))
+        {
+            errorMessage = "複製先フォルダが空です。Assets 配下のパスを指定してください。";
+            return false;
+        }
+
+        string normalized = folderPath.Trim().Replace('\\', '/').TrimEnd('/');
+        if (!string.Equals(normalized, "Assets", StringComparison.Ordinal) &&
+            !normalized.StartsWith("Assets/", StringComparison.Ordinal))
+        {
+            errorMessage = "複製先フォルダはプロジェクトの \"Assets\" 配下で指定してください（例: Assets/AdjustedAnimations）。";
+            return false;
+        }
+
+        string[] segments = normalized.Split('/');
+        char[] invalidChars = Path.GetInvalidFileNameChars();
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string seg = segments[i];
+            if (string.IsNullOrWhiteSpace(seg) || seg == "." || seg == "..")
+            {
+                errorMessage = "複製先フォルダのパスに無効なセグメント（空フォルダや \"..\" 等）が含まれています。";
+                return false;
+            }
+            if (seg.IndexOfAny(invalidChars) >= 0)
+            {
+                errorMessage = $"複製先フォルダ名「{seg}」にファイルシステムで使用できない文字が含まれています。";
+                return false;
+            }
+        }
+
+        errorMessage = null;
+        return true;
+    }
+
     private static void EnsureAssetFolderExists(string folderPath)
     {
-        string normalized = folderPath.Replace('\\', '/').TrimEnd('/');
+        string normalized = folderPath.Trim().Replace('\\', '/').TrimEnd('/');
         if (AssetDatabase.IsValidFolder(normalized)) return;
 
-        string[] parts = normalized.Split('/');
+        string[] parts = normalized.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || !string.Equals(parts[0], "Assets", StringComparison.Ordinal))
+            throw new IOException($"無効な複製先フォルダパスです: {folderPath}");
+
         string current = parts[0];
         for (int i = 1; i < parts.Length; i++)
         {
             string next = current + "/" + parts[i];
             if (!AssetDatabase.IsValidFolder(next))
-                AssetDatabase.CreateFolder(current, parts[i]);
+            {
+                string guid = AssetDatabase.CreateFolder(current, parts[i]);
+                if (string.IsNullOrEmpty(guid))
+                    throw new IOException($"フォルダを作成できませんでした: {next}");
+            }
             current = next;
         }
+
+        if (!AssetDatabase.IsValidFolder(normalized))
+            throw new IOException($"複製先フォルダの準備に失敗しました: {normalized}");
     }
 
     private static string SanitizeFileName(string name)
     {
-        if (string.IsNullOrEmpty(name)) return "Animation";
+        if (string.IsNullOrWhiteSpace(name)) return "Animation";
         foreach (char c in Path.GetInvalidFileNameChars())
             name = name.Replace(c, '_');
-        return name.Trim();
+        name = name.Trim().Trim('.');
+        return string.IsNullOrEmpty(name) ? "Animation" : name;
     }
 
     private static string ToAssetsRelativePath(string fullPath)

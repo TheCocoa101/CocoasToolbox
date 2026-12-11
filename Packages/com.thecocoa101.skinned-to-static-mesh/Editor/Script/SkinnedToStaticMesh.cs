@@ -269,6 +269,13 @@ public class SkinnedToStaticMesh : EditorWindow
         if (errors.Count > 0)
         {
             Debug.LogWarning("[SkinnedToStaticMesh] 一部エラー:\n" + string.Join("\n", errors));
+            if (records.Count == 0)
+            {
+                EditorUtility.DisplayDialog(
+                    "Skinned To Static Mesh",
+                    "変換に失敗しました:\n" + string.Join("\n", errors),
+                    "OK");
+            }
         }
     }
 
@@ -307,6 +314,11 @@ public class SkinnedToStaticMesh : EditorWindow
         SyncEnabledListLength();
     }
 
+    private void OnSelectionChange()
+    {
+        Repaint();
+    }
+
     // ─────────────────────────────────────────────────────────
     //  外部からのターゲットセット用メソッド
     // ─────────────────────────────────────────────────────────
@@ -333,7 +345,7 @@ public class SkinnedToStaticMesh : EditorWindow
                 if (smr != null && !_smrList.Contains(smr))
                 {
                     _smrList.Add(smr);
-                    _smrEnabled.Add(true);
+                    _smrEnabled.Add(smr.sharedMesh != null);
                 }
             }
         }
@@ -449,6 +461,12 @@ public class SkinnedToStaticMesh : EditorWindow
 
                 if (_rootObject == null)
                 {
+                    if (_smrList.Count > 0)
+                    {
+                        _smrList.Clear();
+                        _smrEnabled.Clear();
+                    }
+
                     EditorGUILayout.HelpBox(
                         "ボーンを曲げる・BlendShapeを調整するなどして形を作った GameObject をセットしてください。\n" +
                         "配下の SkinnedMeshRenderer を自動収集します。",
@@ -558,10 +576,10 @@ public class SkinnedToStaticMesh : EditorWindow
                             GUILayout.MinWidth(80f), GUILayout.ExpandWidth(true));
                     }
 
-                    string summary = BuildSMRRowBadge(_smrList[i]);
+                    string summary = BuildSMRRowBadge(_smrList[i], i);
                     if (!string.IsNullOrEmpty(summary))
                     {
-                        GUILayout.Label(summary, BadgeStyle, GUILayout.Width(148f));
+                        GUILayout.Label(summary, BadgeStyle, GUILayout.Width(164f));
                     }
 
                     if (!_useRootMode)
@@ -581,16 +599,27 @@ public class SkinnedToStaticMesh : EditorWindow
         }
     }
 
-    private string BuildSMRRowBadge(SkinnedMeshRenderer smr)
+    private string BuildSMRRowBadge(SkinnedMeshRenderer smr, int rowIndex)
     {
         if (smr == null) return "未設定";
         if (!smr.gameObject.scene.IsValid()) return "[Asset不可]";
         if (smr.sharedMesh == null) return "[Meshなし]";
 
-        int boneCount = CountValidBones(smr);
+        for (int j = 0; j < rowIndex; j++)
+        {
+            if (_smrList[j] == smr)
+                return "[重複]";
+        }
+
+        bool singularWarn = HasSingularScale(smr.transform) &&
+            (_convertMode == ConvertMode.InPlace || !HasEffectiveSkinning(smr, smr.sharedMesh));
+        if (singularWarn) return "[Scale=0]";
+
+        CountBoneStats(smr, out int boneCount, out int missingBones);
         int activeBS = CountActiveBlendShapes(smr);
         string stateTag = (!smr.gameObject.activeInHierarchy || !smr.enabled) ? "[非表示] " : "";
-        return $"{stateTag}Bone:{boneCount} / BS:{activeBS}";
+        string boneText = missingBones > 0 ? $"Bone:{boneCount}(欠損{missingBones})" : $"Bone:{boneCount}";
+        return $"{stateTag}{boneText} / BS:{activeBS}";
     }
 
     private void DrawOptionsSection()
@@ -613,9 +642,11 @@ public class SkinnedToStaticMesh : EditorWindow
             }
             else
             {
-                EditorGUILayout.HelpBox(
-                    "対象の SkinnedMeshRenderer を直接 MeshFilter + MeshRenderer に差し替えます（Ctrl+Z で Undo 可能）。",
-                    MessageType.None);
+                int activeCountForWarn = GetActiveSMRs().Count;
+                string inPlaceMsg = (_combineMeshes && activeCountForWarn > 1)
+                    ? "対象の SkinnedMeshRenderer を直接 MeshFilter + MeshRenderer に差し替え、2番目以降の SMR（および空の GameObject）を削除します（実行前に確認ダイアログを表示／Ctrl+Z で Undo 可能）。"
+                    : "対象の SkinnedMeshRenderer を直接 MeshFilter + MeshRenderer に差し替えます（実行前に確認ダイアログを表示／Ctrl+Z で Undo 可能）。";
+                EditorGUILayout.HelpBox(inPlaceMsg, MessageType.Warning);
             }
 
             EditorGUILayout.Space(4f);
@@ -634,6 +665,13 @@ public class SkinnedToStaticMesh : EditorWindow
                 {
                     EditorGUILayout.LabelField($"※ 空欄時は自動で「{defaultName}」になります", EditorStyles.miniLabel);
                 }
+
+                if (GetActiveSMRs().Count == 1)
+                {
+                    EditorGUILayout.LabelField(
+                        "※ 1件のみ選択中：同一マテリアルのサブメッシュ統合および指定名での出力を行います",
+                        WrapMiniStyle);
+                }
             }
 
             EditorGUILayout.Space(4f);
@@ -650,17 +688,16 @@ public class SkinnedToStaticMesh : EditorWindow
                 }
             }
 
+            string targetParentError = ValidateTargetParent(_targetParent, GetActiveSMRs(), _convertMode, _combineMeshes);
             if (_targetParent == null)
             {
                 EditorGUILayout.LabelField(
                     "未指定：現在の階層位置にそのまま配置します（Head や Chest ボーンを入れるとその子に追従配置できます）",
                     WrapMiniStyle);
             }
-            else if (!_targetParent.gameObject.scene.IsValid())
+            else if (!string.IsNullOrEmpty(targetParentError))
             {
-                EditorGUILayout.HelpBox(
-                    "配置先には Scene（Hierarchy）上のボーン・Transform を指定してください。",
-                    MessageType.Warning);
+                EditorGUILayout.HelpBox(targetParentError, MessageType.Error);
             }
             else
             {
@@ -690,7 +727,15 @@ public class SkinnedToStaticMesh : EditorWindow
 
                 if (GUILayout.Button("…", GUILayout.Width(28f)))
                 {
-                    string initial = string.IsNullOrEmpty(_fileSavePath) ? Application.dataPath : _fileSavePath;
+                    string initial = Application.dataPath;
+                    if (!string.IsNullOrEmpty(_fileSavePath))
+                    {
+                        string projectRoot = Path.GetDirectoryName(Application.dataPath) ?? "";
+                        string candidate = Path.GetFullPath(Path.Combine(projectRoot, _fileSavePath));
+                        if (Directory.Exists(candidate))
+                            initial = candidate;
+                    }
+
                     string abs = EditorUtility.OpenFolderPanel("保存先フォルダを選択", initial, "");
                     if (!string.IsNullOrEmpty(abs))
                     {
@@ -708,8 +753,8 @@ public class SkinnedToStaticMesh : EditorWindow
                         {
                             SetStatus("保存先は現在のプロジェクトの Assets フォルダ内を指定してください。", MessageType.Warning);
                         }
-                        GUIUtility.ExitGUI();
                     }
+                    GUIUtility.ExitGUI();
                 }
 
                 if (!string.IsNullOrEmpty(_fileSavePath) && GUILayout.Button("戻す", EditorStyles.miniButton, GUILayout.Width(42f)))
@@ -728,8 +773,23 @@ public class SkinnedToStaticMesh : EditorWindow
     {
         var actives = GetActiveSMRs();
         bool hasInvalidSceneObj = actives.Any(s => !s.gameObject.scene.IsValid());
-        bool hasInvalidParent = _targetParent != null && !_targetParent.gameObject.scene.IsValid();
+        string parentError = ValidateTargetParent(_targetParent, actives, _convertMode, _combineMeshes);
+        bool hasInvalidParent = !string.IsNullOrEmpty(parentError);
         bool canExecute = actives.Count > 0 && !hasInvalidSceneObj && !hasInvalidParent && !EditorApplication.isCompiling;
+
+        if (EditorApplication.isPlaying)
+        {
+            EditorGUILayout.HelpBox(
+                "Play Mode 中です。生成した .mesh アセットはプロジェクトに残りますが、Scene 上の変更は Play Mode 終了時に破棄されます。",
+                MessageType.Warning);
+        }
+
+        if (hasInvalidSceneObj && !_useRootMode)
+        {
+            EditorGUILayout.HelpBox(
+                "リストに Project 内の Prefab アセット（[Asset不可]）が含まれています。Scene 上のオブジェクトを指定するかチェックを外してください。",
+                MessageType.Warning);
+        }
 
         bool clicked = false;
         using (new EditorGUI.DisabledScope(!canExecute))
@@ -789,6 +849,10 @@ public class SkinnedToStaticMesh : EditorWindow
                         {
                             EditorGUIUtility.PingObject(meshAsset);
                             Selection.activeObject = meshAsset;
+                        }
+                        else
+                        {
+                            SetStatus($"アセットが見つかりません: {rec.MeshAssetPath}", MessageType.Warning);
                         }
                     }
                 }
@@ -882,10 +946,11 @@ public class SkinnedToStaticMesh : EditorWindow
     {
         SyncEnabledListLength();
         var list = new List<SkinnedMeshRenderer>();
+        var seen = new HashSet<SkinnedMeshRenderer>();
         for (int i = 0; i < _smrList.Count; i++)
         {
             var smr = _smrList[i];
-            if (smr != null && smr.sharedMesh != null && _smrEnabled[i])
+            if (smr != null && smr.sharedMesh != null && _smrEnabled[i] && seen.Add(smr))
                 list.Add(smr);
         }
         return list;
@@ -916,12 +981,19 @@ public class SkinnedToStaticMesh : EditorWindow
             return;
         }
 
-        // 「その場で変換」の場合、Prefab インスタンス内の構造変更が必要になるため事前チェック
+        string parentError = ValidateTargetParent(_targetParent, actives, _convertMode, _combineMeshes);
+        if (!string.IsNullOrEmpty(parentError))
+        {
+            SetStatus(parentError, MessageType.Error);
+            return;
+        }
+
+        // 「その場で変換」の場合、破壊的変更の確認および必要に応じた Prefab Unpack を行う
         if (_convertMode == ConvertMode.InPlace)
         {
-            if (!EnsurePrefabInstancesUnpackedForInPlace(actives, _targetParent))
+            if (!ConfirmAndPrepareInPlaceConversion(actives, _targetParent, _combineMeshes))
             {
-                SetStatus("変換をキャンセルしました（Prefab を維持したい場合は「複製して生成」をご利用ください）。", MessageType.Info);
+                SetStatus("変換をキャンセルしました（元を残したい場合は「複製して生成」をご利用ください）。", MessageType.Info);
                 return;
             }
         }
@@ -940,13 +1012,25 @@ public class SkinnedToStaticMesh : EditorWindow
 
         _foldResults = _results.Count > 0;
 
-        // 「その場で変換」後は元の SMR が消えるためリストを更新
+        // 「その場で変換」後は元の SMR が消えるためリストを更新（チェック状態も連動して削除）
         if (_convertMode == ConvertMode.InPlace)
         {
             if (_useRootMode && _rootObject != null)
+            {
                 CollectSMRsFromRoot();
+            }
             else
-                _smrList.RemoveAll(s => s == null);
+            {
+                SyncEnabledListLength();
+                for (int i = _smrList.Count - 1; i >= 0; i--)
+                {
+                    if (_smrList[i] == null)
+                    {
+                        _smrList.RemoveAt(i);
+                        _smrEnabled.RemoveAt(i);
+                    }
+                }
+            }
             SyncEnabledListLength();
         }
 
@@ -972,53 +1056,119 @@ public class SkinnedToStaticMesh : EditorWindow
     }
 
     /// <summary>
-    /// 「その場で変換」時に Prefab インスタンスのコンポーネント削除エラーを防ぐため、必要に応じて Unpack を行う。
+    /// 配置先 Transform の妥当性を検証する（問題なければ null を返す）。
     /// </summary>
-    private static bool EnsurePrefabInstancesUnpackedForInPlace(List<SkinnedMeshRenderer> actives, Transform targetParent)
+    private static string ValidateTargetParent(
+        Transform targetParent,
+        List<SkinnedMeshRenderer> actives,
+        ConvertMode convertMode,
+        bool combineMeshes)
     {
-        var rootsToUnpack = new HashSet<GameObject>();
-        foreach (var smr in actives)
-        {
-            if (smr == null) continue;
-            bool smrFromPrefab = PrefabUtility.IsPartOfPrefabInstance(smr.gameObject) && !PrefabUtility.IsAddedComponentOverride(smr);
-            bool needReparentOut = targetParent != null && smr.transform.parent != targetParent && PrefabUtility.IsPartOfPrefabInstance(smr.gameObject);
+        if (targetParent == null) return null;
 
-            if (smrFromPrefab || needReparentOut)
+        if (!targetParent.gameObject.scene.IsValid())
+            return "配置先には Scene（Hierarchy）上のボーン・Transform を指定してください。";
+
+        if (HasSingularScale(targetParent))
+            return $"配置先「{targetParent.name}」のスケールが 0（または極小）のため配置できません。";
+
+        if (convertMode == ConvertMode.InPlace && actives != null && actives.Count > 0)
+        {
+            if (combineMeshes)
             {
-                var nearest = PrefabUtility.GetNearestPrefabInstanceRoot(smr.gameObject);
-                if (nearest != null)
-                    rootsToUnpack.Add(nearest);
+                var primary = actives[0];
+                if (primary != null && targetParent.IsChildOf(primary.transform))
+                    return $"「その場で変換」の配置先に、変換対象「{primary.name}」自身またはその子階層は指定できません。";
+
+                for (int i = 1; i < actives.Count; i++)
+                {
+                    if (actives[i] != null && targetParent == actives[i].transform)
+                        return $"結合で削除対象となるサブメッシュ「{actives[i].name}」自身を配置先に指定することはできません。";
+                }
+            }
+            else
+            {
+                foreach (var smr in actives)
+                {
+                    if (smr != null && targetParent.IsChildOf(smr.transform))
+                        return $"「その場で変換」の配置先に、変換対象「{smr.name}」自身またはその子階層は指定できません。";
+                }
             }
         }
 
-        if (rootsToUnpack.Count == 0)
+        return null;
+    }
+
+    /// <summary>
+    /// 「その場で変換」の確認ダイアログを表示し、必要に応じて対象 Prefab インスタンスの Unpack を行う。
+    /// </summary>
+    private static bool ConfirmAndPrepareInPlaceConversion(
+        List<SkinnedMeshRenderer> actives,
+        Transform targetParent,
+        bool combineMeshes)
+    {
+        var outermostRootsToUnpack = new HashSet<GameObject>();
+        for (int i = 0; i < actives.Count; i++)
+        {
+            var smr = actives[i];
+            if (smr == null) continue;
+
+            bool isPartOfPrefab = PrefabUtility.IsPartOfPrefabInstance(smr.gameObject);
+            if (!isPartOfPrefab) continue;
+
+            bool smrFromPrefab = !PrefabUtility.IsAddedComponentOverride(smr);
+            bool willReparent = targetParent != null &&
+                (!combineMeshes || i == 0) &&
+                smr.transform.parent != targetParent;
+
+            if (smrFromPrefab || willReparent)
+            {
+                var outermost = PrefabUtility.GetOutermostPrefabInstanceRoot(smr.gameObject);
+                if (outermost != null)
+                    outermostRootsToUnpack.Add(outermost);
+            }
+        }
+
+        string actionDesc = (combineMeshes && actives.Count > 1)
+            ? $"選択中の {actives.Count} 件の SkinnedMeshRenderer を 1 つの StaticMesh に結合し、\n先頭オブジェクトを直接置換・残りの SMR（および空の GameObject）を削除します。"
+            : $"選択中の {actives.Count} 件の SkinnedMeshRenderer をその場で MeshFilter + MeshRenderer に直接差し替えます。";
+
+        if (outermostRootsToUnpack.Count > 0)
+        {
+            string names = string.Join(", ", outermostRootsToUnpack.Select(r => $"「{r.name}」"));
+            bool ok = EditorUtility.DisplayDialog(
+                "その場で変換 / Prefab の Unpack 確認",
+                $"{actionDesc}\n\n" +
+                $"また、処理のため Prefab インスタンス {names} を Unpack する必要があります。\n\n" +
+                "Unpack して変換を続行しますか？\n" +
+                "（※「複製して生成」モードなら Unpack 不要・非破壊で変換できます）",
+                "Unpack して変換",
+                "キャンセル");
+
+            if (!ok)
+                return false;
+
+            Undo.IncrementCurrentGroup();
+            Undo.SetCurrentGroupName("Unpack For Skinned To Static Mesh");
+            foreach (var root in outermostRootsToUnpack)
+            {
+                if (root != null && PrefabUtility.IsPartOfPrefabInstance(root))
+                {
+                    PrefabUtility.UnpackPrefabInstance(root, PrefabUnpackMode.OutermostRoot, InteractionMode.UserAction);
+                }
+            }
             return true;
-
-        string names = string.Join(", ", rootsToUnpack.Select(r => $"「{r.name}」"));
-        bool ok = EditorUtility.DisplayDialog(
-            "Prefab の Unpack 確認",
-            $"「その場で変換」を行うには、Prefab インスタンス {names} を Unpack する必要があります。\n\n" +
-            "Unpack して変換を続行しますか？\n" +
-            "（※「複製して生成」モードなら Unpack 不要でそのまま変換できます）",
-            "Unpack して変換",
-            "キャンセル");
-
-        if (!ok)
-            return false;
-
-        Undo.SetCurrentGroupName("Unpack For Skinned To Static Mesh");
-        foreach (var smr in actives)
-        {
-            if (smr == null) continue;
-            while (PrefabUtility.IsPartOfPrefabInstance(smr.gameObject))
-            {
-                var nearest = PrefabUtility.GetNearestPrefabInstanceRoot(smr.gameObject);
-                if (nearest == null) break;
-                PrefabUtility.UnpackPrefabInstance(nearest, PrefabUnpackMode.OutermostRoot, InteractionMode.UserAction);
-            }
         }
-
-        return true;
+        else
+        {
+            return EditorUtility.DisplayDialog(
+                "その場で変換の確認",
+                $"{actionDesc}\n\n" +
+                "変換を続行しますか？（実行後は Ctrl+Z で Undo 可能です）\n" +
+                "（※ 元の SkinnedMeshRenderer を残したい場合は「複製して生成」をご利用ください）",
+                "変換を実行",
+                "キャンセル");
+        }
     }
 
     private static List<BakeResultRecord> ExecuteBakeInternal(
@@ -1041,29 +1191,35 @@ public class SkinnedToStaticMesh : EditorWindow
             return results;
         }
 
-        // もし targetParent が「その場で変換」で消える他オブジェクトだった場合の保護
-        if (combineMeshes && convertMode == ConvertMode.InPlace && targetParent != null)
+        string parentError = ValidateTargetParent(targetParent, actives, convertMode, combineMeshes);
+        if (!string.IsNullOrEmpty(parentError))
         {
-            for (int i = 1; i < actives.Count; i++)
-            {
-                if (actives[i] != null && targetParent == actives[i].transform)
-                {
-                    errors.Add("結合で削除対象となるサブメッシュ自身を配置先に指定することはできません。");
-                    return results;
-                }
-            }
+            errors.Add(parentError);
+            return results;
         }
 
-        Undo.SetCurrentGroupName("Skinned To Static Mesh");
+        Undo.IncrementCurrentGroup();
         int undoGroup = Undo.GetCurrentGroup();
+        Undo.SetCurrentGroupName("Skinned To Static Mesh");
+        bool showProgress = actives.Count > 1;
 
         try
         {
             // Step 1: まず元のボーン・階層を変形させる前に、全対象SMRの現在ポーズをワールド空間でスナップショット取得
             var posedList = new List<PosedMeshData>();
-            foreach (var smr in actives)
+            for (int i = 0; i < actives.Count; i++)
             {
+                var smr = actives[i];
                 if (smr == null || smr.sharedMesh == null) continue;
+
+                if (showProgress)
+                {
+                    EditorUtility.DisplayProgressBar(
+                        "Skinned To Static Mesh",
+                        $"ポーズ取得中 ({i + 1}/{actives.Count}): {smr.name}",
+                        (float)i / (actives.Count * 2f));
+                }
+
                 try
                 {
                     var posed = CapturePosedMeshInWorldSpace(smr);
@@ -1087,6 +1243,14 @@ public class SkinnedToStaticMesh : EditorWindow
             // Step 2: 結合モード or 個別モードで StaticMesh アセット保存＆GameObject構築
             if (combineMeshes)
             {
+                if (showProgress)
+                {
+                    EditorUtility.DisplayProgressBar(
+                        "Skinned To Static Mesh",
+                        "StaticMesh を結合・保存中...",
+                        0.75f);
+                }
+
                 var rec = BuildCombinedStaticMesh(
                     posedList,
                     rootContext,
@@ -1110,14 +1274,20 @@ public class SkinnedToStaticMesh : EditorWindow
                     targetParent,
                     customSaveDir,
                     results,
-                    errors);
+                    errors,
+                    showProgress);
             }
 
-            AssetDatabase.SaveAssets();
-            SceneView.RepaintAll();
+            if (results.Count > 0)
+            {
+                AssetDatabase.SaveAssets();
+                SceneView.RepaintAll();
+            }
         }
         finally
         {
+            if (showProgress)
+                EditorUtility.ClearProgressBar();
             Undo.CollapseUndoOperations(undoGroup);
         }
 
@@ -1136,7 +1306,8 @@ public class SkinnedToStaticMesh : EditorWindow
         Transform targetParent,
         string customSaveDir,
         List<BakeResultRecord> results,
-        List<string> errors)
+        List<string> errors,
+        bool showProgress)
     {
         // 複製モードで複数SMRがあり、かつ rootContext がある場合（そして rootContext 自体が単一SMR自身ではない場合）は
         // 親グループ GameObject でまとめると Hierarchy が散らからない
@@ -1169,11 +1340,25 @@ public class SkinnedToStaticMesh : EditorWindow
         }
 
         var createdOutputs = new List<Transform>();
+        var succeededPosed = new List<PosedMeshData>();
 
-        foreach (var posed in posedList)
+        for (int idx = 0; idx < posedList.Count; idx++)
         {
+            var posed = posedList[idx];
             var smr = posed.SourceSMR;
             if (smr == null) continue;
+
+            if (showProgress)
+            {
+                EditorUtility.DisplayProgressBar(
+                    "Skinned To Static Mesh",
+                    $"StaticMesh 構築・保存中 ({idx + 1}/{posedList.Count}): {smr.name}",
+                    0.5f + (float)idx / (posedList.Count * 2f));
+            }
+
+            GameObject createdGo = null;
+            Mesh createdMesh = null;
+            bool meshSavedAsAsset = false;
 
             try
             {
@@ -1181,6 +1366,7 @@ public class SkinnedToStaticMesh : EditorWindow
                 {
                     string objName = StripStaticSuffix(smr.gameObject.name) + "_Static";
                     var outGo = new GameObject(objName);
+                    createdGo = outGo;
                     Undo.RegisterCreatedObjectUndo(outGo, "Create Static Mesh: " + objName);
                     CopyGameObjectMetadata(smr.gameObject, outGo);
 
@@ -1213,9 +1399,11 @@ public class SkinnedToStaticMesh : EditorWindow
                         outGo.transform.localScale = Vector3.one;
                     }
 
-                    Mesh staticMesh = BuildMeshInTargetSpace(new List<PosedMeshData> { posed }, outGo.transform, mergeByMaterial: false, out Material[] outMaterials, out int triCount);
-                    string savedPath = SaveMeshAsset(staticMesh, posed.SourceMesh, smr.name, customSaveDir);
+                    createdMesh = BuildMeshInTargetSpace(new List<PosedMeshData> { posed }, outGo.transform, mergeByMaterial: false, out Material[] outMaterials, out int triCount);
+                    string savedPath = SaveMeshAsset(createdMesh, posed.SourceMesh, smr.name, customSaveDir, out meshSavedAsAsset);
                     Mesh loadedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
+                    if (loadedMesh == null)
+                        throw new IOException($"保存したメッシュアセットの読み込みに失敗しました: {savedPath}");
 
                     var mf = outGo.AddComponent<MeshFilter>();
                     mf.sharedMesh = loadedMesh;
@@ -1225,6 +1413,8 @@ public class SkinnedToStaticMesh : EditorWindow
 
                     EditorUtility.SetDirty(outGo);
                     createdOutputs.Add(outGo.transform);
+                    succeededPosed.Add(posed);
+                    createdGo = null;
 
                     results.Add(new BakeResultRecord
                     {
@@ -1242,16 +1432,22 @@ public class SkinnedToStaticMesh : EditorWindow
                 {
                     // その場で変換（InPlace）
                     GameObject go = smr.gameObject;
+                    if (HasSingularScale(go.transform))
+                        throw new InvalidOperationException("オブジェクトのワールドスケールが 0（または極小）のため「その場で変換」できません。スケールを修正するか「複製して生成」をご利用ください。");
+
                     if (targetParent != null && go.transform.parent != targetParent)
                     {
                         Undo.SetTransformParent(go.transform, targetParent, true, "Reparent Static Mesh");
                     }
 
-                    Mesh staticMesh = BuildMeshInTargetSpace(new List<PosedMeshData> { posed }, go.transform, mergeByMaterial: false, out Material[] outMaterials, out int triCount);
-                    string savedPath = SaveMeshAsset(staticMesh, posed.SourceMesh, smr.name, customSaveDir);
+                    createdMesh = BuildMeshInTargetSpace(new List<PosedMeshData> { posed }, go.transform, mergeByMaterial: false, out Material[] outMaterials, out int triCount);
+                    string savedPath = SaveMeshAsset(createdMesh, posed.SourceMesh, smr.name, customSaveDir, out meshSavedAsAsset);
                     Mesh loadedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
+                    if (loadedMesh == null)
+                        throw new IOException($"保存したメッシュアセットの読み込みに失敗しました: {savedPath}");
 
                     ReplaceSMRWithStaticComponents(smr, loadedMesh, outMaterials);
+                    succeededPosed.Add(posed);
 
                     results.Add(new BakeResultRecord
                     {
@@ -1268,14 +1464,24 @@ public class SkinnedToStaticMesh : EditorWindow
             }
             catch (Exception ex)
             {
+                if (createdMesh != null && !meshSavedAsAsset)
+                    DestroyImmediate(createdMesh);
+                if (createdGo != null)
+                    Undo.DestroyObjectImmediate(createdGo);
+
                 errors.Add($"{smr.name}: {ex.Message}");
                 Debug.LogException(ex);
             }
         }
 
+        if (groupContainer != null && createdOutputs.Count == 0)
+        {
+            Undo.DestroyObjectImmediate(groupContainer.gameObject);
+        }
+
         if (convertMode == ConvertMode.Duplicate && hideSourceOnDuplicate && createdOutputs.Count > 0)
         {
-            HideOriginalSourcesSafely(posedList, rootContext, createdOutputs);
+            HideOriginalSourcesSafely(succeededPosed, rootContext, createdOutputs);
         }
     }
 
@@ -1301,11 +1507,16 @@ public class SkinnedToStaticMesh : EditorWindow
             ? defaultBaseName + "_Static"
             : combinedObjectName.Trim();
 
+        GameObject createdGo = null;
+        Mesh createdMesh = null;
+        bool meshSavedAsAsset = false;
+
         try
         {
             if (convertMode == ConvertMode.Duplicate)
             {
                 var outGo = new GameObject(finalObjName);
+                createdGo = outGo;
                 Undo.RegisterCreatedObjectUndo(outGo, "Create Combined Static Mesh: " + finalObjName);
                 CopyGameObjectMetadata(primarySMR.gameObject, outGo);
 
@@ -1329,9 +1540,11 @@ public class SkinnedToStaticMesh : EditorWindow
                     outGo.transform.localScale = Vector3.one;
                 }
 
-                Mesh combinedMesh = BuildMeshInTargetSpace(posedList, outGo.transform, mergeByMaterial: true, out Material[] outMaterials, out int triCount);
-                string savedPath = SaveMeshAsset(combinedMesh, posedList[0].SourceMesh, StripStaticSuffix(finalObjName), customSaveDir);
+                createdMesh = BuildMeshInTargetSpace(posedList, outGo.transform, mergeByMaterial: true, out Material[] outMaterials, out int triCount);
+                string savedPath = SaveMeshAsset(createdMesh, posedList[0].SourceMesh, StripStaticSuffix(finalObjName), customSaveDir, out meshSavedAsAsset);
                 Mesh loadedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
+                if (loadedMesh == null)
+                    throw new IOException($"保存したメッシュアセットの読み込みに失敗しました: {savedPath}");
 
                 var mf = outGo.AddComponent<MeshFilter>();
                 mf.sharedMesh = loadedMesh;
@@ -1340,6 +1553,7 @@ public class SkinnedToStaticMesh : EditorWindow
                 CopyRendererSettings(primarySMR, mr, outMaterials);
 
                 EditorUtility.SetDirty(outGo);
+                createdGo = null;
 
                 if (hideSourceOnDuplicate)
                 {
@@ -1362,20 +1576,25 @@ public class SkinnedToStaticMesh : EditorWindow
             {
                 // その場で結合変換：先頭 SMR の GameObject をベースにし、残りの SMR を統合・整理
                 GameObject baseGo = primarySMR.gameObject;
-                if (!string.IsNullOrWhiteSpace(combinedObjectName))
-                {
-                    Undo.RecordObject(baseGo, "Rename Combined Static Mesh");
-                    baseGo.name = finalObjName;
-                }
+                if (HasSingularScale(baseGo.transform))
+                    throw new InvalidOperationException($"先頭オブジェクト「{baseGo.name}」のワールドスケールが 0（または極小）のため「その場で変換」できません。スケールを修正するか「複製して生成」をご利用ください。");
 
                 if (targetParent != null && baseGo.transform.parent != targetParent)
                 {
                     Undo.SetTransformParent(baseGo.transform, targetParent, true, "Reparent Combined Static Mesh");
                 }
 
-                Mesh combinedMesh = BuildMeshInTargetSpace(posedList, baseGo.transform, mergeByMaterial: true, out Material[] outMaterials, out int triCount);
-                string savedPath = SaveMeshAsset(combinedMesh, posedList[0].SourceMesh, StripStaticSuffix(finalObjName), customSaveDir);
+                createdMesh = BuildMeshInTargetSpace(posedList, baseGo.transform, mergeByMaterial: true, out Material[] outMaterials, out int triCount);
+                string savedPath = SaveMeshAsset(createdMesh, posedList[0].SourceMesh, StripStaticSuffix(finalObjName), customSaveDir, out meshSavedAsAsset);
                 Mesh loadedMesh = AssetDatabase.LoadAssetAtPath<Mesh>(savedPath);
+                if (loadedMesh == null)
+                    throw new IOException($"保存したメッシュアセットの読み込みに失敗しました: {savedPath}");
+
+                if (!string.IsNullOrWhiteSpace(combinedObjectName))
+                {
+                    Undo.RecordObject(baseGo, "Rename Combined Static Mesh");
+                    baseGo.name = finalObjName;
+                }
 
                 ReplaceSMRWithStaticComponents(primarySMR, loadedMesh, outMaterials);
 
@@ -1387,8 +1606,11 @@ public class SkinnedToStaticMesh : EditorWindow
                     GameObject otherGo = otherSmr.gameObject;
                     Undo.DestroyObjectImmediate(otherSmr);
 
-                    // 他のコンポーネント（Transform以外）も子オブジェクトも無ければ GameObject 自体も整理
+                    // 他のコンポーネント（Transform以外）も子オブジェクトも無く、Prefab インスタンスの非オーバーライド子でなければ GameObject 自体も整理
+                    bool canDestroyOtherGo = !PrefabUtility.IsPartOfPrefabInstance(otherGo) ||
+                                             PrefabUtility.IsAddedGameObjectOverride(otherGo);
                     if (otherGo != baseGo &&
+                        canDestroyOtherGo &&
                         otherGo.transform.childCount == 0 &&
                         otherGo.GetComponents<Component>().Length <= 1)
                     {
@@ -1411,6 +1633,11 @@ public class SkinnedToStaticMesh : EditorWindow
         }
         catch (Exception ex)
         {
+            if (createdMesh != null && !meshSavedAsAsset)
+                DestroyImmediate(createdMesh);
+            if (createdGo != null)
+                Undo.DestroyObjectImmediate(createdGo);
+
             errors.Add($"結合エラー: {ex.Message}");
             Debug.LogException(ex);
             return null;
@@ -1443,7 +1670,10 @@ public class SkinnedToStaticMesh : EditorWindow
             // 現在のボーン変形（移動・回転・非一様スケール）＋全BlendShape変形を適用した頂点を、
             // Matrix4x4.TRS(smr.transform.position, smr.transform.rotation, Vector3.one) 基準の空間で出力する。
             // スケール成分を含まない剛体変換なので、親やSMRの非一様スケールで法線・頂点が歪まない。
-            var baked = new Mesh();
+            var baked = new Mesh
+            {
+                indexFormat = srcMesh.indexFormat
+            };
             try
             {
                 smr.BakeMesh(baked, false);
@@ -1452,6 +1682,9 @@ public class SkinnedToStaticMesh : EditorWindow
                 Quaternion rot = smr.transform.rotation;
 
                 var bVerts = baked.vertices;
+                if (bVerts == null || bVerts.Length != vc)
+                    throw new InvalidOperationException($"BakeMesh の頂点数（{bVerts?.Length ?? 0}）が元メッシュ（{vc}）と一致しません。");
+
                 var wVerts = new Vector3[vc];
                 for (int i = 0; i < vc; i++)
                     wVerts[i] = rigidToWorld.MultiplyPoint3x4(bVerts[i]);
@@ -1500,9 +1733,12 @@ public class SkinnedToStaticMesh : EditorWindow
         }
 
         // 頂点カラー & 全8チャンネルUV（次元保持）を元Meshから取得
-        var cols = srcMesh.colors32;
-        if (cols != null && cols.Length == vc)
-            data.Colors32 = cols;
+        if (srcMesh.HasVertexAttribute(VertexAttribute.Color))
+        {
+            var cols = srcMesh.colors32;
+            if (cols != null && cols.Length == vc)
+                data.Colors32 = cols;
+        }
 
         for (int ch = 0; ch < 8; ch++)
             data.UVChannels[ch] = ReadUVChannel(srcMesh, ch);
@@ -1529,11 +1765,14 @@ public class SkinnedToStaticMesh : EditorWindow
         if (!anyBone) return false;
 
         return srcMesh.HasVertexAttribute(VertexAttribute.BlendWeight) ||
-               (srcMesh.boneWeights != null && srcMesh.boneWeights.Length > 0);
+               srcMesh.GetBonesPerVertex().Length > 0;
     }
 
     private static void EvaluateBlendShapesOnlyInWorldSpace(SkinnedMeshRenderer smr, Mesh srcMesh, PosedMeshData data)
     {
+        if (HasSingularScale(smr.transform))
+            throw new InvalidOperationException("ボーンを持たない SkinnedMeshRenderer のワールドスケールが 0（または極小）のため変換できません。");
+
         int vc = srcMesh.vertexCount;
         var verts = srcMesh.vertices;
         var norms = srcMesh.normals;
@@ -1553,11 +1792,12 @@ public class SkinnedToStaticMesh : EditorWindow
         if (bsCount > 0)
         {
             var dV = new Vector3[vc];
-            var dN = new Vector3[vc];
-            var dT = new Vector3[vc];
+            var dN = hasNorms ? new Vector3[vc] : null;
+            var dT = hasTans ? new Vector3[vc] : null;
             var dVPrev = new Vector3[vc];
-            var dNPrev = new Vector3[vc];
-            var dTPrev = new Vector3[vc];
+            var dNPrev = hasNorms ? new Vector3[vc] : null;
+            var dTPrev = hasTans ? new Vector3[vc] : null;
+            var controlPoints = new List<(float weight, int frameIndex)>(8);
 
             for (int bi = 0; bi < bsCount; bi++)
             {
@@ -1567,52 +1807,68 @@ public class SkinnedToStaticMesh : EditorWindow
                 int fc = srcMesh.GetBlendShapeFrameCount(bi);
                 if (fc <= 0) continue;
 
-                if (fc == 1)
+                // Unity 仕様準拠：ウェイト 0 の暗黙ゼロデルタ点を含めた制御点列で区間補間／外挿を行う
+                controlPoints.Clear();
+                bool hasZeroPoint = false;
+                for (int fi = 0; fi < fc; fi++)
                 {
-                    float fw = srcMesh.GetBlendShapeFrameWeight(bi, 0);
-                    if (Mathf.Approximately(fw, 0f)) continue;
-                    float factor = w / fw;
-                    srcMesh.GetBlendShapeFrameVertices(bi, 0, dV, dN, dT);
-                    ApplyBlendDelta(verts, norms, tanDirs, dV, dN, dT, factor, hasNorms, hasTans);
+                    float fw = srcMesh.GetBlendShapeFrameWeight(bi, fi);
+                    if (Mathf.Approximately(fw, 0f))
+                        hasZeroPoint = true;
+                    controlPoints.Add((fw, fi));
+                }
+                if (!hasZeroPoint)
+                    controlPoints.Add((0f, -1));
+
+                if (controlPoints.Count < 2) continue;
+                controlPoints.Sort((a, b) => a.weight.CompareTo(b.weight));
+
+                int seg = 0;
+                if (w <= controlPoints[0].weight)
+                {
+                    seg = 0;
+                }
+                else if (w >= controlPoints[controlPoints.Count - 1].weight)
+                {
+                    seg = controlPoints.Count - 2;
                 }
                 else
                 {
-                    // マルチフレーム BlendShape の補間
-                    float firstW = srcMesh.GetBlendShapeFrameWeight(bi, 0);
-                    float lastW = srcMesh.GetBlendShapeFrameWeight(bi, fc - 1);
-
-                    if (w <= firstW)
+                    for (int k = 0; k < controlPoints.Count - 1; k++)
                     {
-                        float factor = !Mathf.Approximately(firstW, 0f) ? (w / firstW) : 0f;
-                        srcMesh.GetBlendShapeFrameVertices(bi, 0, dV, dN, dT);
-                        ApplyBlendDelta(verts, norms, tanDirs, dV, dN, dT, factor, hasNorms, hasTans);
-                    }
-                    else if (w >= lastW)
-                    {
-                        float factor = !Mathf.Approximately(lastW, 0f) ? (w / lastW) : 1f;
-                        srcMesh.GetBlendShapeFrameVertices(bi, fc - 1, dV, dN, dT);
-                        ApplyBlendDelta(verts, norms, tanDirs, dV, dN, dT, factor, hasNorms, hasTans);
-                    }
-                    else
-                    {
-                        for (int fi = 0; fi < fc - 1; fi++)
+                        if (w >= controlPoints[k].weight && w <= controlPoints[k + 1].weight)
                         {
-                            float w0 = srcMesh.GetBlendShapeFrameWeight(bi, fi);
-                            float w1 = srcMesh.GetBlendShapeFrameWeight(bi, fi + 1);
-                            if (w >= w0 && w <= w1)
-                            {
-                                float t = Mathf.Approximately(w1, w0) ? 0f : (w - w0) / (w1 - w0);
-                                srcMesh.GetBlendShapeFrameVertices(bi, fi, dVPrev, dNPrev, dTPrev);
-                                srcMesh.GetBlendShapeFrameVertices(bi, fi + 1, dV, dN, dT);
-                                for (int v = 0; v < vc; v++)
-                                {
-                                    verts[v] += Vector3.Lerp(dVPrev[v], dV[v], t);
-                                    if (hasNorms) norms[v] += Vector3.Lerp(dNPrev[v], dN[v], t);
-                                    if (hasTans) tanDirs[v] += Vector3.Lerp(dTPrev[v], dT[v], t);
-                                }
-                                break;
-                            }
+                            seg = k;
+                            break;
                         }
+                    }
+                }
+
+                var p0 = controlPoints[seg];
+                var p1 = controlPoints[seg + 1];
+                float span = p1.weight - p0.weight;
+                if (Mathf.Approximately(span, 0f)) continue;
+                float t = (w - p0.weight) / span;
+
+                if (p0.frameIndex < 0)
+                {
+                    srcMesh.GetBlendShapeFrameVertices(bi, p1.frameIndex, dV, dN, dT);
+                    ApplyBlendDelta(verts, norms, tanDirs, dV, dN, dT, t, hasNorms, hasTans);
+                }
+                else if (p1.frameIndex < 0)
+                {
+                    srcMesh.GetBlendShapeFrameVertices(bi, p0.frameIndex, dV, dN, dT);
+                    ApplyBlendDelta(verts, norms, tanDirs, dV, dN, dT, 1f - t, hasNorms, hasTans);
+                }
+                else
+                {
+                    srcMesh.GetBlendShapeFrameVertices(bi, p0.frameIndex, dVPrev, dNPrev, dTPrev);
+                    srcMesh.GetBlendShapeFrameVertices(bi, p1.frameIndex, dV, dN, dT);
+                    for (int v = 0; v < vc; v++)
+                    {
+                        verts[v] += Vector3.LerpUnclamped(dVPrev[v], dV[v], t);
+                        if (hasNorms) norms[v] += Vector3.LerpUnclamped(dNPrev[v], dN[v], t);
+                        if (hasTans) tanDirs[v] += Vector3.LerpUnclamped(dTPrev[v], dT[v], t);
                     }
                 }
             }
@@ -1673,6 +1929,8 @@ public class SkinnedToStaticMesh : EditorWindow
             return new UVChannelData { Dimension = 0 };
 
         int dim = mesh.GetVertexAttributeDimension(attr);
+        if (dim <= 0)
+            return new UVChannelData { Dimension = 0 };
         if (dim <= 2)
         {
             var list = new List<Vector2>(mesh.vertexCount);
@@ -1749,6 +2007,9 @@ public class SkinnedToStaticMesh : EditorWindow
         out Material[] outMaterials,
         out int totalTriangleCount)
     {
+        if (HasSingularScale(dstTransform))
+            throw new InvalidOperationException($"出力先 Transform「{dstTransform.name}」のワールドスケールが 0（または極小）のため座標変換できません。");
+
         Matrix4x4 dstLocalToWorld = dstTransform.localToWorldMatrix;
         Matrix4x4 dstWorldToLocal = dstTransform.worldToLocalMatrix;
         Matrix4x4 normalWorldToLocal = dstLocalToWorld.transpose;
@@ -1851,20 +2112,31 @@ public class SkinnedToStaticMesh : EditorWindow
                         offsetIndices[t + 2] = sub.Indices[t + 1] + vertexOffset;
                     }
                 }
+                else if (flipWinding && sub.Topology == MeshTopology.Quads)
+                {
+                    for (int q = 0; q + 3 < sub.Indices.Length; q += 4)
+                    {
+                        offsetIndices[q] = sub.Indices[q] + vertexOffset;
+                        offsetIndices[q + 1] = sub.Indices[q + 3] + vertexOffset;
+                        offsetIndices[q + 2] = sub.Indices[q + 2] + vertexOffset;
+                        offsetIndices[q + 3] = sub.Indices[q + 1] + vertexOffset;
+                    }
+                }
                 else
                 {
                     for (int idx = 0; idx < sub.Indices.Length; idx++)
                         offsetIndices[idx] = sub.Indices[idx] + vertexOffset;
                 }
 
+                Material normMat = sub.Material == null ? null : sub.Material;
                 if (mergeByMaterial && sub.Topology == MeshTopology.Triangles)
                 {
-                    var key = new MaterialKey(sub.Material);
+                    var key = new MaterialKey(normMat);
                     if (!mergedBuckets.TryGetValue(key, out var bucket))
                     {
                         bucket = new List<int>(offsetIndices.Length);
                         mergedBuckets[key] = bucket;
-                        materialOrder.Add(sub.Material);
+                        materialOrder.Add(normMat);
                     }
                     bucket.AddRange(offsetIndices);
                 }
@@ -1872,7 +2144,7 @@ public class SkinnedToStaticMesh : EditorWindow
                 {
                     unmergedSubMeshes.Add(new SubMeshTriangles
                     {
-                        Material = sub.Material,
+                        Material = normMat,
                         Topology = sub.Topology,
                         Indices = offsetIndices
                     });
@@ -1914,7 +2186,7 @@ public class SkinnedToStaticMesh : EditorWindow
             foreach (var mat in materialOrder)
             {
                 var tris = mergedBuckets[new MaterialKey(mat)];
-                mesh.SetTriangles(tris, sIdx++);
+                mesh.SetTriangles(tris, sIdx++, false);
                 matList.Add(mat);
                 totalTriangleCount += tris.Count / 3;
             }
@@ -1923,12 +2195,12 @@ public class SkinnedToStaticMesh : EditorWindow
             {
                 if (extra.Topology == MeshTopology.Triangles)
                 {
-                    mesh.SetTriangles(extra.Indices, sIdx++);
+                    mesh.SetTriangles(extra.Indices, sIdx++, false);
                     totalTriangleCount += extra.Indices.Length / 3;
                 }
                 else
                 {
-                    mesh.SetIndices(extra.Indices, extra.Topology, sIdx++);
+                    mesh.SetIndices(extra.Indices, extra.Topology, sIdx++, false);
                 }
                 matList.Add(extra.Material);
             }
@@ -1941,12 +2213,12 @@ public class SkinnedToStaticMesh : EditorWindow
                 var sub = unmergedSubMeshes[s];
                 if (sub.Topology == MeshTopology.Triangles)
                 {
-                    mesh.SetTriangles(sub.Indices, s);
+                    mesh.SetTriangles(sub.Indices, s, false);
                     totalTriangleCount += sub.Indices.Length / 3;
                 }
                 else
                 {
-                    mesh.SetIndices(sub.Indices, sub.Topology, s);
+                    mesh.SetIndices(sub.Indices, sub.Topology, s, false);
                 }
                 matList.Add(sub.Material);
             }
@@ -1960,7 +2232,7 @@ public class SkinnedToStaticMesh : EditorWindow
     private readonly struct MaterialKey : IEquatable<MaterialKey>
     {
         private readonly int _instanceId;
-        public MaterialKey(Material mat) => _instanceId = ReferenceEquals(mat, null) ? 0 : mat.GetInstanceID();
+        public MaterialKey(Material mat) => _instanceId = mat == null ? 0 : mat.GetInstanceID();
         public bool Equals(MaterialKey other) => _instanceId == other._instanceId;
         public override bool Equals(object obj) => obj is MaterialKey other && Equals(other);
         public override int GetHashCode() => _instanceId;
@@ -2195,7 +2467,7 @@ public class SkinnedToStaticMesh : EditorWindow
             bool hasOtherRenderer = go.GetComponentsInChildren<Renderer>(false)
                 .Any(r => r != null && r != smr && (!(r is SkinnedMeshRenderer s) || !convertedSet.Contains(s)));
 
-            if (!containsOutput && !hasOtherRenderer && go.transform.childCount == 0)
+            if (!containsOutput && !hasOtherRenderer && go.transform.childCount == 0 && go.GetComponents<Component>().Length <= 2)
             {
                 Undo.RecordObject(go, "Hide Original Skinned Mesh");
                 go.SetActive(false);
@@ -2214,38 +2486,54 @@ public class SkinnedToStaticMesh : EditorWindow
     //  .mesh アセット保存ユーティリティ
     // ─────────────────────────────────────────────────────────
 
-    private static string SaveMeshAsset(Mesh mesh, Mesh referenceSourceMesh, string fallbackBaseName, string customSaveDir)
+    private static string SaveMeshAsset(Mesh mesh, Mesh referenceSourceMesh, string fallbackBaseName, string customSaveDir, out bool createdAsset)
     {
+        createdAsset = false;
         string srcPath = referenceSourceMesh != null ? AssetDatabase.GetAssetPath(referenceSourceMesh) : "";
         string saveDir = ResolveSaveDir(srcPath, customSaveDir);
         EnsureFolder(saveDir);
+
+        if (!AssetDatabase.IsValidFolder(saveDir))
+            throw new IOException($"保存先フォルダを作成・検証できませんでした: {saveDir}");
 
         string rawBase = !string.IsNullOrWhiteSpace(fallbackBaseName)
             ? fallbackBaseName
             : (referenceSourceMesh != null ? referenceSourceMesh.name : "Mesh");
         string cleanBase = SanitizeFileName(StripStaticSuffix(rawBase));
         if (string.IsNullOrEmpty(cleanBase)) cleanBase = "Mesh";
+        if (cleanBase.Length > 80) cleanBase = cleanBase.Substring(0, 80).TrimEnd('.', ' ');
+        if (string.IsNullOrEmpty(cleanBase)) cleanBase = "Mesh";
 
         int nextNum = ResolveNextStaticNumber(saveDir, cleanBase, ".mesh");
         string fileName = $"{cleanBase}{STATIC_SUFFIX_MARKER}{nextNum:D3}.mesh";
         string assetPath = AssetDatabase.GenerateUniqueAssetPath(saveDir + "/" + fileName);
+        if (string.IsNullOrEmpty(assetPath))
+            throw new IOException($"アセット保存パスの生成に失敗しました: {saveDir}/{fileName}");
 
         mesh.name = Path.GetFileNameWithoutExtension(assetPath);
         AssetDatabase.CreateAsset(mesh, assetPath);
+        createdAsset = true;
 
         return assetPath;
     }
 
     private static string ResolveSaveDir(string srcAssetPath, string customSaveDir)
     {
-        if (!string.IsNullOrWhiteSpace(customSaveDir) && customSaveDir.StartsWith("Assets", StringComparison.OrdinalIgnoreCase))
-            return customSaveDir.Replace('\\', '/').TrimEnd('/');
+        if (!string.IsNullOrWhiteSpace(customSaveDir))
+        {
+            string normCustom = customSaveDir.Replace('\\', '/').Trim().TrimEnd('/');
+            if (normCustom.Equals("Assets", StringComparison.OrdinalIgnoreCase) ||
+                normCustom.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+            {
+                return normCustom;
+            }
+        }
 
         if (!string.IsNullOrEmpty(srcAssetPath) && srcAssetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
         {
             string dir = Path.GetDirectoryName(srcAssetPath);
             if (!string.IsNullOrEmpty(dir))
-                return dir.Replace('\\', '/');
+                return dir.Replace('\\', '/').TrimEnd('/');
         }
 
         return DEFAULT_FALLBACK_DIR;
@@ -2257,15 +2545,20 @@ public class SkinnedToStaticMesh : EditorWindow
         if (AssetDatabase.IsValidFolder(folderPath)) return;
 
         string[] parts = folderPath.Split('/');
-        if (parts.Length == 0) return;
+        if (parts.Length == 0 || !parts[0].Equals("Assets", StringComparison.OrdinalIgnoreCase))
+            throw new IOException($"保存先パスは Assets フォルダ内である必要があります: {folderPath}");
 
-        string current = parts[0]; // "Assets"
+        string current = "Assets";
         for (int i = 1; i < parts.Length; i++)
         {
             if (string.IsNullOrEmpty(parts[i])) continue;
             string next = current + "/" + parts[i];
             if (!AssetDatabase.IsValidFolder(next))
-                AssetDatabase.CreateFolder(current, parts[i]);
+            {
+                string guid = AssetDatabase.CreateFolder(current, parts[i]);
+                if (string.IsNullOrEmpty(guid) && !AssetDatabase.IsValidFolder(next))
+                    throw new IOException($"フォルダの作成に失敗しました: {next}");
+            }
             current = next;
         }
     }
@@ -2274,13 +2567,17 @@ public class SkinnedToStaticMesh : EditorWindow
     {
         int maxNum = -1;
         string prefix = baseName + STATIC_SUFFIX_MARKER;
+        string normDir = dir.Replace('\\', '/').TrimEnd('/');
 
-        if (!AssetDatabase.IsValidFolder(dir)) return 0;
+        if (!AssetDatabase.IsValidFolder(normDir)) return 0;
 
-        string[] guids = AssetDatabase.FindAssets("", new[] { dir });
+        string[] guids = AssetDatabase.FindAssets("", new[] { normDir });
         foreach (string guid in guids)
         {
             string path = AssetDatabase.GUIDToAssetPath(guid);
+            string assetDir = (Path.GetDirectoryName(path) ?? "").Replace('\\', '/').TrimEnd('/');
+            if (!assetDir.Equals(normDir, StringComparison.OrdinalIgnoreCase)) continue;
+
             string fileName = Path.GetFileName(path);
 
             if (!fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
@@ -2331,23 +2628,61 @@ public class SkinnedToStaticMesh : EditorWindow
         if (string.IsNullOrEmpty(name)) return "";
         foreach (char c in Path.GetInvalidFileNameChars())
             name = name.Replace(c, '_');
-        return name.Trim();
+        return name.Trim().TrimEnd('.');
     }
 
     // ─────────────────────────────────────────────────────────
-    //  カウント・ステータスユーティリティ
+    //  カウント・検証・ステータスユーティリティ
     // ─────────────────────────────────────────────────────────
+
+    private static bool HasSingularScale(Transform t)
+    {
+        if (t == null) return true;
+        Matrix4x4 m = t.localToWorldMatrix;
+        Vector3 c0 = new Vector3(m.m00, m.m10, m.m20);
+        Vector3 c1 = new Vector3(m.m01, m.m11, m.m21);
+        Vector3 c2 = new Vector3(m.m02, m.m12, m.m22);
+
+        float lenSq0 = c0.sqrMagnitude;
+        float lenSq1 = c1.sqrMagnitude;
+        float lenSq2 = c2.sqrMagnitude;
+        if (lenSq0 < 1e-12f || lenSq1 < 1e-12f || lenSq2 < 1e-12f)
+            return true;
+
+        float det = m.determinant;
+        if (float.IsNaN(det) || float.IsInfinity(det))
+            return true;
+
+        float volScale = Mathf.Sqrt(lenSq0 * lenSq1 * lenSq2);
+        if (volScale <= 0f || float.IsNaN(volScale) || float.IsInfinity(volScale))
+            return true;
+
+        return Mathf.Abs(det) / volScale < 1e-6f;
+    }
+
+    private static void CountBoneStats(SkinnedMeshRenderer smr, out int validDistinctCount, out int missingCount)
+    {
+        validDistinctCount = 0;
+        missingCount = 0;
+        if (smr == null) return;
+        var bones = smr.bones;
+        if (bones == null) return;
+
+        var seen = new HashSet<Transform>();
+        for (int i = 0; i < bones.Length; i++)
+        {
+            var b = bones[i];
+            if (b == null)
+                missingCount++;
+            else if (seen.Add(b))
+                validDistinctCount++;
+        }
+    }
 
     private static int CountValidBones(SkinnedMeshRenderer smr)
     {
-        if (smr == null || smr.bones == null) return 0;
-        int c = 0;
-        var seen = new HashSet<Transform>();
-        foreach (var b in smr.bones)
-        {
-            if (b != null && seen.Add(b)) c++;
-        }
-        return c;
+        CountBoneStats(smr, out int validCount, out _);
+        return validCount;
     }
 
     private static int CountDistinctBones(List<PosedMeshData> list)

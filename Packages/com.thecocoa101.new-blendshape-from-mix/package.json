@@ -1,7 +1,7 @@
 {
   "name": "com.thecocoa101.new-blendshape-from-mix",
   "displayName": "New Blendshape From Mix",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "unity": "2022.3",
   "description": "複数の BlendShape を任意ウェイトでプレビュー合成し、非破壊で新しい BlendShape を含む .mesh アセットを作成するエディタ拡張ツール（Cocoa's Toolbox）",
   "author": {

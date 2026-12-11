@@ -4,8 +4,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
 
 /// <summary>
 /// Hair Mesh Color Changer — Cocoa's Toolbox
@@ -160,6 +162,7 @@ public class HairMeshColorChanger : EditorWindow
 
     // SceneView リアルタイムプレビュー用の元状態退避
     private bool _isScenePreviewApplied = false;
+    private bool _restorePreviewAfterSave = false;
     private Component _previewAppliedRenderer;
     private Material[] _originalSharedMaterials;
     private Mesh _originalSharedMesh;
@@ -284,6 +287,14 @@ public class HairMeshColorChanger : EditorWindow
         AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
         EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
         EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+        EditorSceneManager.sceneSaving -= OnSceneSaving;
+        EditorSceneManager.sceneSaving += OnSceneSaving;
+        EditorSceneManager.sceneSaved -= OnSceneSaved;
+        EditorSceneManager.sceneSaved += OnSceneSaved;
+        PrefabStage.prefabSaving -= OnPrefabSaving;
+        PrefabStage.prefabSaving += OnPrefabSaving;
+        PrefabStage.prefabSaved -= OnPrefabSaved;
+        PrefabStage.prefabSaved += OnPrefabSaved;
 
         SyncHashSetFromSerializedList();
         if (_activeRenderer != null || _targetRootOrGo != null)
@@ -298,18 +309,25 @@ public class HairMeshColorChanger : EditorWindow
         Undo.undoRedoPerformed -= OnUndoRedo;
         AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
         EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
+        EditorSceneManager.sceneSaving -= OnSceneSaving;
+        EditorSceneManager.sceneSaved -= OnSceneSaved;
+        PrefabStage.prefabSaving -= OnPrefabSaving;
+        PrefabStage.prefabSaved -= OnPrefabSaved;
+        _restorePreviewAfterSave = false;
         RestoreScenePreview();
         DestroyPreviewTextures();
     }
 
     private void OnDestroy()
     {
+        _restorePreviewAfterSave = false;
         RestoreScenePreview();
         DestroyPreviewTextures();
     }
 
     private void OnBeforeAssemblyReload()
     {
+        _restorePreviewAfterSave = false;
         RestoreScenePreview();
         DestroyPreviewTextures();
     }
@@ -318,13 +336,81 @@ public class HairMeshColorChanger : EditorWindow
     {
         if (state == PlayModeStateChange.ExitingEditMode)
         {
+            _restorePreviewAfterSave = false;
             RestoreScenePreview();
+        }
+    }
+
+    private void OnSceneSaving(Scene scene, string path)
+    {
+        if (_isScenePreviewApplied)
+        {
+            _restorePreviewAfterSave = true;
+            RestoreScenePreview();
+        }
+    }
+
+    private void OnSceneSaved(Scene scene)
+    {
+        if (_restorePreviewAfterSave)
+        {
+            _restorePreviewAfterSave = false;
+            UpdatePreviewAndScene();
+        }
+    }
+
+    private void OnPrefabSaving(GameObject prefabContentsRoot)
+    {
+        if (_isScenePreviewApplied)
+        {
+            _restorePreviewAfterSave = true;
+            RestoreScenePreview();
+        }
+    }
+
+    private void OnPrefabSaved(GameObject prefabContentsRoot)
+    {
+        if (_restorePreviewAfterSave)
+        {
+            _restorePreviewAfterSave = false;
+            UpdatePreviewAndScene();
         }
     }
 
     private void OnUndoRedo()
     {
         SyncHashSetFromSerializedList();
+
+        if (_activeRenderer == null)
+        {
+            RestoreScenePreview();
+            _ctx = null;
+            _hoveredIslandId = -1;
+            Repaint();
+            SceneView.RepaintAll();
+            return;
+        }
+
+        if (!_isScenePreviewApplied && _ctx != null)
+        {
+            Mesh currentMesh = _ctx.SMR != null ? _ctx.SMR.sharedMesh : (_ctx.MF != null ? _ctx.MF.sharedMesh : null);
+            if (currentMesh != _ctx.SourceMesh)
+            {
+                RebuildContext(keepSelection: false);
+                Repaint();
+                SceneView.RepaintAll();
+                return;
+            }
+
+            Material mat = GetActiveTargetMaterial();
+            Texture currentTex = mat != null ? HairTextureProcessor.GetMainTextureFromMaterial(mat, out _) : null;
+            if (currentTex != _cachedSourceTex)
+            {
+                BuildSubMeshLabels();
+                LoadSourceTextureForActiveSlot();
+            }
+        }
+
         _maskDirty = true;
         _colorDirty = true;
         UpdatePreviewAndScene();
@@ -410,6 +496,8 @@ public class HairMeshColorChanger : EditorWindow
     private void RebuildContext(bool keepSelection)
     {
         RestoreScenePreview();
+        _hoveredIslandId = -1;
+        _isSceneDragging = false;
 
         if (_activeRenderer == null && _targetRootOrGo != null)
         {
@@ -419,15 +507,21 @@ public class HairMeshColorChanger : EditorWindow
         if (_activeRenderer == null)
         {
             _ctx = null;
+            _cachedSourceTex = null;
+            _overlappingUnselectedCount = 0;
             _selectedIslands.Clear();
             _selectedIslandList.Clear();
+            DestroyPreviewTextures();
             return;
         }
 
         _ctx = HairMeshContext.Create(_activeRenderer);
         if (_ctx == null || !_ctx.IsValid)
         {
-            SetStatus("有効なメッシュが見つかりませんでした。", MessageType.Warning);
+            string err = (_ctx != null && !string.IsNullOrEmpty(_ctx.LastError))
+                ? _ctx.LastError
+                : "有効なメッシュが見つかりませんでした。";
+            SetStatus(err, MessageType.Warning);
             return;
         }
 
@@ -466,7 +560,9 @@ public class HairMeshColorChanger : EditorWindow
             return;
         }
 
-        Material[] mats = GetRendererSharedMaterials(_ctx.TargetRenderer);
+        Material[] mats = _isScenePreviewApplied && _originalSharedMaterials != null
+            ? _originalSharedMaterials
+            : GetRendererSharedMaterials(_ctx.TargetRenderer);
         int count = _ctx.SubMeshCount;
         _subMeshLabels = new string[count];
 
@@ -562,17 +658,6 @@ public class HairMeshColorChanger : EditorWindow
         _selectedIslandList.AddRange(_selectedIslands.OrderBy(x => x));
     }
 
-    private void RecordSelectionChange(string undoLabel)
-    {
-        Undo.RecordObject(this, undoLabel);
-        SyncSerializedListFromHashSet();
-        _maskDirty = true;
-        _colorDirty = true;
-        UpdatePreviewAndScene();
-        Repaint();
-        SceneView.RepaintAll();
-    }
-
     private void ApplyIslandSelectionAction(int islandId, bool addMode, bool singleSelect)
     {
         if (_ctx == null || islandId < 0 || islandId >= _ctx.Islands.Count) return;
@@ -633,6 +718,8 @@ public class HairMeshColorChanger : EditorWindow
         _maskDirty = true;
         _colorDirty = true;
         UpdatePreviewAndScene();
+        Repaint();
+        SceneView.RepaintAll();
     }
 
     private void InvertIslandSelection()
@@ -650,6 +737,8 @@ public class HairMeshColorChanger : EditorWindow
         _maskDirty = true;
         _colorDirty = true;
         UpdatePreviewAndScene();
+        Repaint();
+        SceneView.RepaintAll();
     }
 
     private void ClearIslandSelection()
@@ -661,6 +750,8 @@ public class HairMeshColorChanger : EditorWindow
         _maskDirty = true;
         _colorDirty = true;
         UpdatePreviewAndScene();
+        Repaint();
+        SceneView.RepaintAll();
     }
 
     private int GetEffectiveSubMeshFilter()
@@ -678,18 +769,23 @@ public class HairMeshColorChanger : EditorWindow
         if (_ctx == null || !_ctx.IsValid) return;
 
         int subFilter = GetEffectiveSubMeshFilter();
+        bool isSplitMode = (_colorApplyMode == ColorApplyMode.SplitSubMeshAndMaterial) || _previewSplitSubMeshForOverlap;
 
         if (_maskDirty || _previewMask == null || _previewMask.Length != _previewWidth * _previewHeight)
         {
+            float previewScale = (float)_previewWidth / Mathf.Max(512, _cachedSourceTex != null ? _cachedSourceTex.width : 512);
+            int scaledPad = _uvPaddingPx > 0 ? Mathf.Max(1, Mathf.RoundToInt(_uvPaddingPx * previewScale)) : 0;
+            int scaledFeather = _uvFeatherPx > 0 ? Mathf.Max(1, Mathf.RoundToInt(_uvFeatherPx * previewScale)) : 0;
+
             _previewMask = HairTextureProcessor.RasterizeUVMask(
                 _ctx,
                 _selectedIslands,
                 subFilter,
                 _previewWidth,
                 _previewHeight,
-                Mathf.RoundToInt(_uvPaddingPx * ((float)_previewWidth / Mathf.Max(512, _cachedSourceTex != null ? _cachedSourceTex.width : 512))),
-                Mathf.RoundToInt(_uvFeatherPx * ((float)_previewWidth / Mathf.Max(512, _cachedSourceTex != null ? _cachedSourceTex.width : 512))),
-                _protectUnselectedUV);
+                scaledPad,
+                scaledFeather,
+                !isSplitMode && _protectUnselectedUV);
 
             _overlappingUnselectedCount = _ctx.CountOverlappingUnselectedIslands(_selectedIslands, subFilter);
             UpdatePreviewMaskTexture();
@@ -704,14 +800,9 @@ public class HairMeshColorChanger : EditorWindow
                 LoadSourceTextureForActiveSlot();
             }
 
-            // サブメッシュ分離プレビュー時は選択された房全体に色変更が乗るため、全領域またはマスク領域に色変更を適用
-            float[] effectiveMask = (_previewSplitSubMeshForOverlap || _colorApplyMode == ColorApplyMode.SplitSubMeshAndMaterial)
-                ? null // サブメッシュ分離時は新マテリアル全体（またはマスク）に適用
-                : _previewMask;
-
             HairTextureProcessor.ApplyColorAdjustments(
                 _previewSrcPixels,
-                effectiveMask != null ? effectiveMask : _previewMask,
+                _previewMask,
                 _previewDstPixels,
                 _hueShift,
                 _saturationDelta,
@@ -783,10 +874,22 @@ public class HairMeshColorChanger : EditorWindow
             RestoreScenePreview();
         }
 
+        Material[] sourceMats = _isScenePreviewApplied && _originalSharedMaterials != null
+            ? _originalSharedMaterials
+            : GetRendererSharedMaterials(_ctx.TargetRenderer).ToArray();
+
+        int targetSlot = Mathf.Clamp(_selectedSubMeshIndex, 0, Mathf.Max(0, sourceMats.Length - 1));
+        Material baseMat = (sourceMats.Length > targetSlot) ? sourceMats[targetSlot] : null;
+        if (baseMat == null)
+        {
+            if (_isScenePreviewApplied) RestoreScenePreview();
+            return;
+        }
+
         if (!_isScenePreviewApplied)
         {
             _previewAppliedRenderer = _ctx.TargetRenderer;
-            _originalSharedMaterials = GetRendererSharedMaterials(_previewAppliedRenderer).ToArray();
+            _originalSharedMaterials = sourceMats;
             _originalSharedMesh = _ctx.SourceMesh;
             _isScenePreviewApplied = true;
         }
@@ -794,10 +897,6 @@ public class HairMeshColorChanger : EditorWindow
         DestroyTempPreviewAssetsOnly();
 
         bool useSplitSubMesh = (_colorApplyMode == ColorApplyMode.SplitSubMeshAndMaterial) || _previewSplitSubMeshForOverlap;
-        int targetSlot = Mathf.Clamp(_selectedSubMeshIndex, 0, Mathf.Max(0, _originalSharedMaterials.Length - 1));
-        Material baseMat = (_originalSharedMaterials.Length > targetSlot) ? _originalSharedMaterials[targetSlot] : null;
-
-        if (baseMat == null) return;
 
         Material previewMat = new Material(baseMat)
         {
@@ -812,9 +911,10 @@ public class HairMeshColorChanger : EditorWindow
             _tempPreviewSplitMesh = BuildSubMeshSplitMesh(_originalSharedMesh, _ctx, _selectedIslands, targetSlot);
             _tempPreviewSplitMesh.hideFlags = HideFlags.HideAndDontSave;
 
-            var newMats = new Material[_originalSharedMaterials.Length + 1];
+            int newSlotIdx = Mathf.Max(1, _originalSharedMesh.subMeshCount);
+            var newMats = new Material[Mathf.Max(_originalSharedMaterials.Length, newSlotIdx + 1)];
             Array.Copy(_originalSharedMaterials, newMats, _originalSharedMaterials.Length);
-            newMats[newMats.Length - 1] = previewMat;
+            newMats[newSlotIdx] = previewMat;
             _tempPreviewMaterials = new[] { previewMat };
 
             if (_ctx.SMR != null) _ctx.SMR.sharedMesh = _tempPreviewSplitMesh;
@@ -931,10 +1031,21 @@ public class HairMeshColorChanger : EditorWindow
 
     private void OnSceneGUI(SceneView sceneView)
     {
-        if (_ctx == null || !_ctx.IsValid) return;
+        if (_ctx == null || !_ctx.IsValid)
+        {
+            if (_isScenePreviewApplied) RestoreScenePreview();
+            return;
+        }
 
         Event e = Event.current;
         int subFilter = GetEffectiveSubMeshFilter();
+
+        // ドラッグ状態の安全解除（SceneView外でのMouseUp・Ignore対応）
+        if ((e.type == EventType.MouseUp || e.type == EventType.Ignore) && _isSceneDragging)
+        {
+            _isSceneDragging = false;
+            if (e.type == EventType.MouseUp && e.button == 0) e.Use();
+        }
 
         // 1. 選択オーバーレイ描画
         if (e.type == EventType.Repaint && _sceneHighlightMode != SceneHighlightMode.None)
@@ -963,7 +1074,19 @@ public class HairMeshColorChanger : EditorWindow
             _ctx.Islands.Count,
             _hoveredIslandId,
             () => { ClearIslandSelection(); Repaint(); },
-            () => { _scenePickActive = false; _hoveredIslandId = -1; Repaint(); SceneView.RepaintAll(); });
+            () => { _scenePickActive = false; _hoveredIslandId = -1; _isSceneDragging = false; Repaint(); SceneView.RepaintAll(); });
+
+        // HUD 領域上のマウス操作は SceneView のレイキャストへ貫通させない
+        if (HairSceneOverlayRenderer.SceneHUDRect.Contains(e.mousePosition))
+        {
+            if (_hoveredIslandId != -1)
+            {
+                _hoveredIslandId = -1;
+                sceneView.Repaint();
+                Repaint();
+            }
+            return;
+        }
 
         // カメラ操作（Alt押下、右クリック、中クリック）は一切妨げない
         if (e.alt || e.button == 1 || e.button == 2)
@@ -1146,6 +1269,23 @@ public class HairMeshColorChanger : EditorWindow
                     }
                 }
             }
+
+            if (_targetRootOrGo != null && _candidateRenderers.Count == 0)
+            {
+                EditorGUILayout.HelpBox(
+                    "指定されたオブジェクト配下に有効な Mesh を持つ SkinnedMeshRenderer / MeshRenderer が見つかりませんでした。",
+                    MessageType.Warning);
+            }
+            else if (_ctx != null && !_ctx.IsValid && !string.IsNullOrEmpty(_ctx.LastError))
+            {
+                EditorGUILayout.HelpBox(_ctx.LastError, MessageType.Warning);
+            }
+            else if (_ctx != null && _ctx.IsValid && _cachedSourceTex == null)
+            {
+                EditorGUILayout.HelpBox(
+                    "選択中のマテリアルスロットにメインテクスチャが設定されていないため、白ベース（単色）でプレビュー・出力されます。",
+                    MessageType.Warning);
+            }
         }
     }
 
@@ -1198,7 +1338,12 @@ public class HairMeshColorChanger : EditorWindow
                 _sceneHighlightMode = (SceneHighlightMode)EditorGUILayout.Popup(
                     (int)_sceneHighlightMode,
                     new[] { "表示: ワイヤーのみ", "表示: 塗り+ワイヤー", "表示: ホバーのみ", "表示: なし" },
-                    GUILayout.Width(130f));
+                    GUILayout.Width(122f));
+
+                _raycastBothSides = EditorGUILayout.ToggleLeft(
+                    new GUIContent("両面", "裏向きのポリゴンもクリック対象にします（髪メッシュ推奨）"),
+                    _raycastBothSides,
+                    GUILayout.Width(48f));
             }
 
             // 一括選択操作ボタン
@@ -1251,6 +1396,9 @@ public class HairMeshColorChanger : EditorWindow
                 {
                     if (_previewSplitSubMeshForOverlap)
                         _colorApplyMode = ColorApplyMode.SplitSubMeshAndMaterial;
+                    else if (_colorApplyMode == ColorApplyMode.SplitSubMeshAndMaterial)
+                        _colorApplyMode = ColorApplyMode.DuplicateMaterial;
+                    _maskDirty = true;
                     _colorDirty = true;
                     UpdatePreviewAndScene();
                 }
@@ -1371,19 +1519,27 @@ public class HairMeshColorChanger : EditorWindow
 
             EditorGUILayout.Space(2f);
 
+            float nextHue = _hueShift;
+            float nextSat = _saturationDelta;
+            float nextBri = _brightnessDelta;
+            float nextCon = _contrastDelta;
+            bool nextUseTint = _useTint;
+            Color nextTintColor = _tintColor;
+            float nextTintStrength = _tintStrength;
+
             EditorGUI.BeginChangeCheck();
 
             // 1. 色相 (Hue)
-            DrawSliderWithReset("① 色相 (Hue)", ref _hueShift, -180f, 180f, 0f, "°");
+            DrawSliderWithReset("① 色相 (Hue)", ref nextHue, -180f, 180f, 0f, "°");
 
             // 2. 彩度 (Saturation)
-            DrawSliderWithReset("② 彩度 (Saturation)", ref _saturationDelta, -100f, 100f, 0f, "%");
+            DrawSliderWithReset("② 彩度 (Saturation)", ref nextSat, -100f, 100f, 0f, "%");
 
             // 3. 明度 (Brightness / Value)
-            DrawSliderWithReset("③ 明度 (Brightness)", ref _brightnessDelta, -100f, 100f, 0f, "%");
+            DrawSliderWithReset("③ 明度 (Brightness)", ref nextBri, -100f, 100f, 0f, "%");
 
             // 4. コントラスト (Contrast)
-            DrawSliderWithReset("④ コントラスト (Contrast)", ref _contrastDelta, -100f, 100f, 0f, "%");
+            DrawSliderWithReset("④ コントラスト (Contrast)", ref nextCon, -100f, 100f, 0f, "%");
 
             // 補助オプション：色乗せ（黒髪・白髪のカラライズ用）
             _foldTintOption = EditorGUILayout.Foldout(_foldTintOption, "補助オプション：色乗せ（黒髪・白髪に色を付ける場合）", true);
@@ -1393,11 +1549,11 @@ public class HairMeshColorChanger : EditorWindow
                 {
                     using (new EditorGUILayout.HorizontalScope())
                     {
-                        _useTint = EditorGUILayout.ToggleLeft("色乗せ (Tint) を有効化", _useTint, GUILayout.Width(145f));
-                        using (new EditorGUI.DisabledScope(!_useTint))
+                        nextUseTint = EditorGUILayout.ToggleLeft("色乗せ (Tint) を有効化", nextUseTint, GUILayout.Width(145f));
+                        using (new EditorGUI.DisabledScope(!nextUseTint))
                         {
-                            _tintColor = EditorGUILayout.ColorField(_tintColor, GUILayout.Width(70f));
-                            _tintStrength = EditorGUILayout.Slider(_tintStrength, 0f, 1f);
+                            nextTintColor = EditorGUILayout.ColorField(nextTintColor, GUILayout.Width(70f));
+                            nextTintStrength = EditorGUILayout.Slider(nextTintStrength, 0f, 1f);
                         }
                     }
                 }
@@ -1406,6 +1562,13 @@ public class HairMeshColorChanger : EditorWindow
             if (EditorGUI.EndChangeCheck())
             {
                 Undo.RecordObject(this, "Adjust Hair Color Sliders");
+                _hueShift = nextHue;
+                _saturationDelta = nextSat;
+                _brightnessDelta = nextBri;
+                _contrastDelta = nextCon;
+                _useTint = nextUseTint;
+                _tintColor = nextTintColor;
+                _tintStrength = nextTintStrength;
                 _colorDirty = true;
                 UpdatePreviewAndScene();
             }
@@ -1414,21 +1577,36 @@ public class HairMeshColorChanger : EditorWindow
 
             // UVマスク境界（パディング・ぼかし）設定
             EditorGUILayout.LabelField("UVマスク境界設定（シームにじみ防止）", EditorStyles.miniBoldLabel);
+            int nextPad = _uvPaddingPx;
+            int nextFeather = _uvFeatherPx;
+            bool nextProtect = _protectUnselectedUV;
             EditorGUI.BeginChangeCheck();
             using (new EditorGUILayout.HorizontalScope())
             {
-                _uvPaddingPx = EditorGUILayout.IntSlider("UVパディング (px)", _uvPaddingPx, 0, 32);
+                nextPad = EditorGUILayout.IntSlider("UVパディング (px)", nextPad, 0, 32);
             }
             using (new EditorGUILayout.HorizontalScope())
             {
-                _uvFeatherPx = EditorGUILayout.IntSlider("境界ぼかし (px)", _uvFeatherPx, 0, 16);
-                _protectUnselectedUV = EditorGUILayout.ToggleLeft("他のUV島への色漏れ防止", _protectUnselectedUV, GUILayout.Width(155f));
+                nextFeather = EditorGUILayout.IntSlider("境界ぼかし (px)", nextFeather, 0, 16);
+                nextProtect = EditorGUILayout.ToggleLeft("他のUV島への色漏れ防止", nextProtect, GUILayout.Width(155f));
             }
             if (EditorGUI.EndChangeCheck())
             {
+                Undo.RecordObject(this, "Adjust Hair UV Mask Settings");
+                _uvPaddingPx = nextPad;
+                _uvFeatherPx = nextFeather;
+                _protectUnselectedUV = nextProtect;
                 _maskDirty = true;
                 _colorDirty = true;
                 UpdatePreviewAndScene();
+            }
+
+            if (_isScenePreviewApplied)
+            {
+                EditorGUILayout.Space(2f);
+                EditorGUILayout.HelpBox(
+                    "リアルタイムプレビュー適用中です（未保存）。ウィンドウを閉じると元のマテリアルに戻ります。確定するには下の保存を実行してください。",
+                    MessageType.Warning);
             }
         }
     }
@@ -1495,6 +1673,7 @@ public class HairMeshColorChanger : EditorWindow
             // ── A. 色変更テクスチャ保存＆マテリアル適用 ──
             EditorGUILayout.LabelField("【A】選択部分の色を変えたテクスチャ (.png) を保存・適用", EditorStyles.miniBoldLabel);
 
+            EditorGUI.BeginChangeCheck();
             _colorApplyMode = (ColorApplyMode)EditorGUILayout.Popup(
                 "適用方法",
                 (int)_colorApplyMode,
@@ -1505,6 +1684,20 @@ public class HairMeshColorChanger : EditorWindow
                     "現在のマテリアルのテクスチャを直接差し替え",
                     "色変更テクスチャ (.png) の保存のみ"
                 });
+            if (EditorGUI.EndChangeCheck())
+            {
+                _previewSplitSubMeshForOverlap = (_colorApplyMode == ColorApplyMode.SplitSubMeshAndMaterial);
+                _maskDirty = true;
+                _colorDirty = true;
+                UpdatePreviewAndScene();
+            }
+
+            if (_selectedIslands.Count > 0 && !HasAnyColorAdjustment())
+            {
+                EditorGUILayout.HelpBox(
+                    "色彩調整スライダーがすべて初期値（0）のため、元テクスチャと同じ色で出力されます。",
+                    MessageType.Info);
+            }
 
             using (new EditorGUI.DisabledScope(_selectedIslands.Count == 0))
             {
@@ -1547,6 +1740,14 @@ public class HairMeshColorChanger : EditorWindow
                     _duplicateMatOnLilToonAssign = EditorGUILayout.ToggleLeft(
                         "元のマテリアルを汚さないようマテリアルを複製して設定する（推奨）",
                         _duplicateMatOnLilToonAssign);
+                }
+
+                Material checkMat = GetActiveTargetMaterial();
+                if (checkMat == null || !checkMat.HasProperty("_Main2ndBlendMask"))
+                {
+                    EditorGUILayout.HelpBox(
+                        "対象マテリアルに _Main2ndBlendMask プロパティが見つかりません（lilToon 以外のシェーダー）。マスク .png の保存のみ実行され、マテリアル自動設定はスキップされます。",
+                        MessageType.Warning);
                 }
             }
 
@@ -1614,6 +1815,9 @@ public class HairMeshColorChanger : EditorWindow
         // プレビュー状態を一旦解除して正確な元状態に対して処理する
         RestoreScenePreview();
 
+        Material createdMat = null;
+        Mesh createdSplitMesh = null;
+
         try
         {
             Material origMat = GetActiveTargetMaterial();
@@ -1625,6 +1829,7 @@ public class HairMeshColorChanger : EditorWindow
             Color32[] fullDstPixels = new Color32[fullW * fullH];
 
             int subFilter = GetEffectiveSubMeshFilter();
+            bool isSplitMode = _colorApplyMode == ColorApplyMode.SplitSubMeshAndMaterial;
             float[] fullMask = HairTextureProcessor.RasterizeUVMask(
                 _ctx,
                 _selectedIslands,
@@ -1633,7 +1838,7 @@ public class HairMeshColorChanger : EditorWindow
                 fullH,
                 _uvPaddingPx,
                 _uvFeatherPx,
-                _protectUnselectedUV);
+                !isSplitMode && _protectUnselectedUV);
 
             HairTextureProcessor.ApplyColorAdjustments(
                 fullSrcPixels,
@@ -1647,7 +1852,10 @@ public class HairMeshColorChanger : EditorWindow
                 _tintColor,
                 _tintStrength);
 
-            var outTex = new Texture2D(fullW, fullH, TextureFormat.RGBA32, false, false);
+            var outTex = new Texture2D(fullW, fullH, TextureFormat.RGBA32, false, false)
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
             byte[] pngBytes;
             try
             {
@@ -1660,83 +1868,121 @@ public class HairMeshColorChanger : EditorWindow
                 DestroyImmediate(outTex);
             }
 
+            if (pngBytes == null || pngBytes.Length == 0)
+            {
+                throw new InvalidOperationException("PNG エンコードに失敗しました。");
+            }
+
             string folder = GetEffectiveSaveFolder();
             string baseName = srcTex != null ? srcTex.name : (_ctx.SourceMesh != null ? _ctx.SourceMesh.name : _ctx.TargetGameObject.name);
             string texAssetPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, baseName, COLOR_TEX_SUFFIX, ".png");
+            string srcTexPath = srcTex != null ? AssetDatabase.GetAssetPath(srcTex) : "";
+            if (!string.IsNullOrEmpty(srcTexPath) &&
+                texAssetPath.Equals(srcTexPath.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            {
+                texAssetPath = AssetDatabase.GenerateUniqueAssetPath(texAssetPath);
+            }
 
-            File.WriteAllBytes(texAssetPath, pngBytes);
+            File.WriteAllBytes(HairTextureProcessor.AssetPathToFullPath(texAssetPath), pngBytes);
             AssetDatabase.ImportAsset(texAssetPath, ImportAssetOptions.ForceSynchronousImport);
 
-            // 元テクスチャのインポート設定（MaxSize等）を引き継ぐ
-            CopyTextureImporterSettingsIfPossible(srcTex, texAssetPath, isLinearMask: false);
+            // 元テクスチャのインポート設定（MaxSize等）を引き継ぐ（出力解像度を下回らないよう保護）
+            CopyTextureImporterSettingsIfPossible(srcTex, texAssetPath, fullW, fullH, isLinearMask: false);
 
             var savedTex = AssetDatabase.LoadAssetAtPath<Texture2D>(texAssetPath);
             UnityEngine.Object secondaryResult = null;
             string secondaryPath = "";
+            bool materialApplySkipped = false;
 
+            Undo.IncrementCurrentGroup();
             Undo.SetCurrentGroupName("Apply Hair Color Change");
             int undoGroup = Undo.GetCurrentGroup();
 
             int targetSlot = Mathf.Clamp(_selectedSubMeshIndex, 0, Mathf.Max(0, _ctx.SubMeshCount - 1));
             Material[] currentMats = GetRendererSharedMaterials(_ctx.TargetRenderer).ToArray();
 
-            if (_colorApplyMode == ColorApplyMode.DuplicateMaterial && origMat != null)
+            if (_colorApplyMode == ColorApplyMode.DuplicateMaterial)
             {
-                string matPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, origMat.name, COLOR_TEX_SUFFIX, ".mat");
-                var newMat = new Material(origMat);
-                AssignTextureToMaterial(newMat, savedTex, _cachedMainTexProperty);
-                AssetDatabase.CreateAsset(newMat, matPath);
-
-                Undo.RecordObject(_ctx.TargetRenderer, "Assign Duplicated Hair Material");
-                if (!_filterBySubMesh)
+                if (origMat != null)
                 {
-                    for (int i = 0; i < currentMats.Length; i++)
-                        if (currentMats[i] == origMat) currentMats[i] = newMat;
-                }
-                else if (targetSlot < currentMats.Length)
-                {
-                    currentMats[targetSlot] = newMat;
-                }
-                SetRendererSharedMaterials(_ctx.TargetRenderer, currentMats);
+                    string matPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, origMat.name, COLOR_TEX_SUFFIX, ".mat");
+                    createdMat = new Material(origMat);
+                    AssignTextureToMaterial(createdMat, savedTex, _cachedMainTexProperty);
+                    AssetDatabase.CreateAsset(createdMat, matPath);
 
-                secondaryResult = newMat;
-                secondaryPath = matPath;
+                    Undo.RecordObject(_ctx.TargetRenderer, "Assign Duplicated Hair Material");
+                    if (!_filterBySubMesh)
+                    {
+                        for (int i = 0; i < currentMats.Length; i++)
+                            if (currentMats[i] == origMat) currentMats[i] = createdMat;
+                    }
+                    else if (targetSlot < currentMats.Length)
+                    {
+                        currentMats[targetSlot] = createdMat;
+                    }
+                    SetRendererSharedMaterials(_ctx.TargetRenderer, currentMats);
+                    EditorUtility.SetDirty(_ctx.TargetRenderer);
+
+                    secondaryResult = createdMat;
+                    secondaryPath = matPath;
+                }
+                else
+                {
+                    materialApplySkipped = true;
+                }
             }
-            else if (_colorApplyMode == ColorApplyMode.SplitSubMeshAndMaterial && origMat != null)
+            else if (_colorApplyMode == ColorApplyMode.SplitSubMeshAndMaterial)
             {
-                // 選択した房だけを新しいサブメッシュスロットに分離した .mesh と複製マテリアルを生成
-                string meshPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, _ctx.SourceMesh.name, SPLIT_MESH_SUFFIX, ".mesh");
-                Mesh splitMesh = BuildSubMeshSplitMesh(_ctx.SourceMesh, _ctx, _selectedIslands, targetSlot);
-                splitMesh.name = Path.GetFileNameWithoutExtension(meshPath);
-                AssetDatabase.CreateAsset(splitMesh, meshPath);
-
-                string matPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, origMat.name, COLOR_TEX_SUFFIX, ".mat");
-                var newMat = new Material(origMat);
-                AssignTextureToMaterial(newMat, savedTex, _cachedMainTexProperty);
-                AssetDatabase.CreateAsset(newMat, matPath);
-
-                Undo.RecordObject(_ctx.TargetRenderer, "Assign Split Hair Mesh & Material");
-                if (_ctx.SMR != null) _ctx.SMR.sharedMesh = splitMesh;
-                else if (_ctx.MF != null)
+                if (origMat != null)
                 {
-                    Undo.RecordObject(_ctx.MF, "Assign Split Hair Mesh");
-                    _ctx.MF.sharedMesh = splitMesh;
+                    // 選択した房だけを新しいサブメッシュスロットに分離した .mesh と複製マテリアルを生成
+                    string meshPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, _ctx.SourceMesh.name, SPLIT_MESH_SUFFIX, ".mesh");
+                    createdSplitMesh = BuildSubMeshSplitMesh(_ctx.SourceMesh, _ctx, _selectedIslands, targetSlot);
+                    createdSplitMesh.name = Path.GetFileNameWithoutExtension(meshPath);
+                    AssetDatabase.CreateAsset(createdSplitMesh, meshPath);
+
+                    string matPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, origMat.name, COLOR_TEX_SUFFIX, ".mat");
+                    createdMat = new Material(origMat);
+                    AssignTextureToMaterial(createdMat, savedTex, _cachedMainTexProperty);
+                    AssetDatabase.CreateAsset(createdMat, matPath);
+
+                    Undo.RecordObject(_ctx.TargetRenderer, "Assign Split Hair Mesh & Material");
+                    if (_ctx.SMR != null) _ctx.SMR.sharedMesh = createdSplitMesh;
+                    else if (_ctx.MF != null)
+                    {
+                        Undo.RecordObject(_ctx.MF, "Assign Split Hair Mesh");
+                        _ctx.MF.sharedMesh = createdSplitMesh;
+                        EditorUtility.SetDirty(_ctx.MF);
+                    }
+
+                    int newSlotIdx = Mathf.Max(1, _ctx.SourceMesh.subMeshCount);
+                    var expandedMats = new Material[Mathf.Max(currentMats.Length, newSlotIdx + 1)];
+                    Array.Copy(currentMats, expandedMats, currentMats.Length);
+                    expandedMats[newSlotIdx] = createdMat;
+                    SetRendererSharedMaterials(_ctx.TargetRenderer, expandedMats);
+                    EditorUtility.SetDirty(_ctx.TargetRenderer);
+
+                    secondaryResult = createdSplitMesh;
+                    secondaryPath = meshPath;
                 }
-
-                var expandedMats = new Material[currentMats.Length + 1];
-                Array.Copy(currentMats, expandedMats, currentMats.Length);
-                expandedMats[expandedMats.Length - 1] = newMat;
-                SetRendererSharedMaterials(_ctx.TargetRenderer, expandedMats);
-
-                secondaryResult = splitMesh;
-                secondaryPath = meshPath;
+                else
+                {
+                    materialApplySkipped = true;
+                }
             }
-            else if (_colorApplyMode == ColorApplyMode.ModifyCurrentMaterial && origMat != null)
+            else if (_colorApplyMode == ColorApplyMode.ModifyCurrentMaterial)
             {
-                Undo.RecordObject(origMat, "Assign Hair Color Texture");
-                AssignTextureToMaterial(origMat, savedTex, _cachedMainTexProperty);
-                EditorUtility.SetDirty(origMat);
-                secondaryResult = origMat;
+                if (origMat != null)
+                {
+                    Undo.RecordObject(origMat, "Assign Hair Color Texture");
+                    AssignTextureToMaterial(origMat, savedTex, _cachedMainTexProperty);
+                    EditorUtility.SetDirty(origMat);
+                    secondaryResult = origMat;
+                }
+                else
+                {
+                    materialApplySkipped = true;
+                }
             }
 
             AssetDatabase.SaveAssets();
@@ -1757,15 +2003,30 @@ public class HairMeshColorChanger : EditorWindow
             _brightnessDelta = 0f;
             _contrastDelta = 0f;
             _useTint = false;
-            RebuildContext(keepSelection: true);
+            RebuildContext(keepSelection: !isSplitMode);
 
             if (savedTex != null)
                 EditorGUIUtility.PingObject(savedTex);
 
-            SetStatus($"色変更テクスチャを保存・適用しました: {texAssetPath}", MessageType.Info);
+            if (materialApplySkipped)
+            {
+                SetStatus($"テクスチャを保存しました: {texAssetPath}（対象マテリアルが未設定のためマテリアル適用はスキップされました）", MessageType.Warning);
+            }
+            else if (_colorApplyMode == ColorApplyMode.SaveTextureOnly)
+            {
+                SetStatus($"色変更テクスチャを保存しました: {texAssetPath}", MessageType.Info);
+            }
+            else
+            {
+                SetStatus($"色変更テクスチャを保存・適用しました: {texAssetPath}", MessageType.Info);
+            }
         }
         catch (Exception ex)
         {
+            if (createdMat != null && string.IsNullOrEmpty(AssetDatabase.GetAssetPath(createdMat)))
+                DestroyImmediate(createdMat);
+            if (createdSplitMesh != null && string.IsNullOrEmpty(AssetDatabase.GetAssetPath(createdSplitMesh)))
+                DestroyImmediate(createdSplitMesh);
             Debug.LogException(ex);
             SetStatus($"保存中にエラーが発生しました: {ex.Message}", MessageType.Error);
         }
@@ -1780,6 +2041,8 @@ public class HairMeshColorChanger : EditorWindow
         }
 
         RestoreScenePreview();
+
+        Material createdMaskMat = null;
 
         try
         {
@@ -1809,7 +2072,10 @@ public class HairMeshColorChanger : EditorWindow
 
             Color32[] maskPixels = HairTextureProcessor.BuildMaskPixels(maskData, _invertMask);
 
-            var outMaskTex = new Texture2D(maskW, maskH, TextureFormat.RGBA32, false, true);
+            var outMaskTex = new Texture2D(maskW, maskH, TextureFormat.RGBA32, false, true)
+            {
+                hideFlags = HideFlags.HideAndDontSave
+            };
             byte[] pngBytes;
             try
             {
@@ -1822,32 +2088,43 @@ public class HairMeshColorChanger : EditorWindow
                 DestroyImmediate(outMaskTex);
             }
 
+            if (pngBytes == null || pngBytes.Length == 0)
+            {
+                throw new InvalidOperationException("マスクテクスチャの PNG エンコードに失敗しました。");
+            }
+
             string folder = GetEffectiveSaveFolder();
             string baseName = _cachedSourceTex != null ? _cachedSourceTex.name : (_ctx.SourceMesh != null ? _ctx.SourceMesh.name : _ctx.TargetGameObject.name);
             string maskAssetPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, baseName, MASK_TEX_SUFFIX, ".png");
 
-            File.WriteAllBytes(maskAssetPath, pngBytes);
+            File.WriteAllBytes(HairTextureProcessor.AssetPathToFullPath(maskAssetPath), pngBytes);
             AssetDatabase.ImportAsset(maskAssetPath, ImportAssetOptions.ForceSynchronousImport);
 
             // マスクテクスチャは sRGB = false でインポートすると lilToon でのブレンド境界が正確になる
-            CopyTextureImporterSettingsIfPossible(_cachedSourceTex, maskAssetPath, isLinearMask: true);
+            CopyTextureImporterSettingsIfPossible(_cachedSourceTex, maskAssetPath, maskW, maskH, isLinearMask: true);
 
             var savedMask = AssetDatabase.LoadAssetAtPath<Texture2D>(maskAssetPath);
             UnityEngine.Object assignedMatObj = null;
+            bool lilToonPropMissing = false;
 
             if (_autoAssignLilToon2ndMask)
             {
                 Material origMat = GetActiveTargetMaterial();
-                if (origMat != null)
+                if (origMat != null && origMat.HasProperty("_Main2ndBlendMask"))
                 {
+                    Undo.IncrementCurrentGroup();
+                    Undo.SetCurrentGroupName("Assign lilToon Hair Mask");
+                    int undoGroup = Undo.GetCurrentGroup();
+
                     Material targetMat = origMat;
                     int targetSlot = Mathf.Clamp(_selectedSubMeshIndex, 0, Mathf.Max(0, _ctx.SubMeshCount - 1));
 
                     if (_duplicateMatOnLilToonAssign)
                     {
                         string matPath = HairTextureProcessor.GenerateUniqueAssetPath(folder, origMat.name, MASK_TEX_SUFFIX, ".mat");
-                        targetMat = new Material(origMat);
-                        AssetDatabase.CreateAsset(targetMat, matPath);
+                        createdMaskMat = new Material(origMat);
+                        AssetDatabase.CreateAsset(createdMaskMat, matPath);
+                        targetMat = createdMaskMat;
 
                         Undo.RecordObject(_ctx.TargetRenderer, "Assign lilToon Masked Material");
                         var mats = GetRendererSharedMaterials(_ctx.TargetRenderer).ToArray();
@@ -1855,6 +2132,7 @@ public class HairMeshColorChanger : EditorWindow
                         {
                             mats[targetSlot] = targetMat;
                             SetRendererSharedMaterials(_ctx.TargetRenderer, mats);
+                            EditorUtility.SetDirty(_ctx.TargetRenderer);
                         }
                     }
                     else
@@ -1864,14 +2142,19 @@ public class HairMeshColorChanger : EditorWindow
 
                     // lilToon の Main Color 2nd プロパティを設定
                     if (targetMat.HasProperty("_UseMain2ndTex"))
-                        targetMat.SetInt("_UseMain2ndTex", 1);
-                    if (targetMat.HasProperty("_Main2ndBlendMask"))
-                        targetMat.SetTexture("_Main2ndBlendMask", savedMask);
+                        targetMat.SetFloat("_UseMain2ndTex", 1f);
+                    targetMat.SetTexture("_Main2ndBlendMask", savedMask);
                     if (targetMat.HasProperty("_Main2ndTex") && targetMat.GetTexture("_Main2ndTex") == null && _cachedSourceTex != null)
                         targetMat.SetTexture("_Main2ndTex", _cachedSourceTex);
 
                     EditorUtility.SetDirty(targetMat);
+                    Undo.CollapseUndoOperations(undoGroup);
                     assignedMatObj = targetMat;
+                    BuildSubMeshLabels();
+                }
+                else
+                {
+                    lilToonPropMissing = true;
                 }
             }
 
@@ -1889,35 +2172,57 @@ public class HairMeshColorChanger : EditorWindow
                 EditorGUIUtility.PingObject(savedMask);
 
             UpdatePreviewAndScene();
-            SetStatus($"lilToon 用マスクテクスチャを保存しました: {maskAssetPath}", MessageType.Info);
+            if (lilToonPropMissing)
+            {
+                SetStatus($"マスクテクスチャを保存しました: {maskAssetPath}（対象マテリアルに _Main2ndBlendMask がないため lilToon 自動設定はスキップされました）", MessageType.Warning);
+            }
+            else
+            {
+                SetStatus($"lilToon 用マスクテクスチャを保存しました: {maskAssetPath}", MessageType.Info);
+            }
         }
         catch (Exception ex)
         {
+            if (createdMaskMat != null && string.IsNullOrEmpty(AssetDatabase.GetAssetPath(createdMaskMat)))
+                DestroyImmediate(createdMaskMat);
             Debug.LogException(ex);
             SetStatus($"マスク保存中にエラーが発生しました: {ex.Message}", MessageType.Error);
         }
     }
 
-    private static void CopyTextureImporterSettingsIfPossible(Texture referenceTex, string newTexAssetPath, bool isLinearMask)
+    private static void CopyTextureImporterSettingsIfPossible(
+        Texture referenceTex, string newTexAssetPath, int exportedWidth, int exportedHeight, bool isLinearMask)
     {
         var newImporter = AssetImporter.GetAtPath(newTexAssetPath) as TextureImporter;
         if (newImporter == null) return;
 
+        int maxDim = Mathf.Max(exportedWidth, exportedHeight);
+        int minRequiredMaxSize = 32;
+        while (minRequiredMaxSize < maxDim && minRequiredMaxSize < 16384)
+            minRequiredMaxSize <<= 1;
+
+        TextureImporter refImporter = null;
         if (referenceTex != null)
         {
             string refPath = AssetDatabase.GetAssetPath(referenceTex);
-            var refImporter = !string.IsNullOrEmpty(refPath) ? AssetImporter.GetAtPath(refPath) as TextureImporter : null;
+            refImporter = !string.IsNullOrEmpty(refPath) ? AssetImporter.GetAtPath(refPath) as TextureImporter : null;
             if (refImporter != null)
             {
-                newImporter.maxTextureSize = refImporter.maxTextureSize;
+                newImporter.maxTextureSize = Mathf.Max(refImporter.maxTextureSize, minRequiredMaxSize);
                 newImporter.textureCompression = refImporter.textureCompression;
                 newImporter.streamingMipmaps = refImporter.streamingMipmaps;
                 newImporter.mipmapEnabled = refImporter.mipmapEnabled;
+                newImporter.wrapMode = refImporter.wrapMode;
             }
         }
 
+        if (refImporter == null)
+        {
+            newImporter.maxTextureSize = Mathf.Max(newImporter.maxTextureSize, minRequiredMaxSize);
+        }
+
         newImporter.sRGBTexture = !isLinearMask;
-        newImporter.alphaIsTransparency = !isLinearMask;
+        newImporter.alphaIsTransparency = isLinearMask ? false : (refImporter != null ? refImporter.alphaIsTransparency : true);
         newImporter.SaveAndReimport();
     }
 
@@ -1932,29 +2237,61 @@ public class HairMeshColorChanger : EditorWindow
         var dst = new Mesh
         {
             name = srcMesh.name + "_Split",
-            indexFormat = vc >= 65536 ? IndexFormat.UInt32 : srcMesh.indexFormat
+            indexFormat = vc >= 65535 ? IndexFormat.UInt32 : srcMesh.indexFormat
         };
 
         dst.vertices = srcMesh.vertices;
-        dst.normals = srcMesh.normals;
-        dst.tangents = srcMesh.tangents;
-        dst.colors32 = srcMesh.colors32;
+
+        bool hasNormals = srcMesh.HasVertexAttribute(VertexAttribute.Normal);
+        if (hasNormals)
+        {
+            var norms = srcMesh.normals;
+            if (norms != null && norms.Length == vc) dst.normals = norms;
+            else hasNormals = false;
+        }
+
+        bool hasTangents = srcMesh.HasVertexAttribute(VertexAttribute.Tangent);
+        if (hasTangents)
+        {
+            var tans = srcMesh.tangents;
+            if (tans != null && tans.Length == vc) dst.tangents = tans;
+            else hasTangents = false;
+        }
+
+        if (srcMesh.HasVertexAttribute(VertexAttribute.Color))
+        {
+            if (srcMesh.GetVertexAttributeFormat(VertexAttribute.Color) == VertexAttributeFormat.Float32)
+            {
+                var cols = srcMesh.colors;
+                if (cols != null && cols.Length == vc) dst.colors = cols;
+            }
+            else
+            {
+                var cols32 = srcMesh.colors32;
+                if (cols32 != null && cols32.Length == vc) dst.colors32 = cols32;
+            }
+        }
 
         var uv2 = new List<Vector2>();
         var uv3 = new List<Vector3>();
         var uv4 = new List<Vector4>();
         for (int ch = 0; ch < 8; ch++)
         {
-            int dim = srcMesh.GetVertexAttributeDimension((VertexAttribute)((int)VertexAttribute.TexCoord0 + ch));
+            var attr = (VertexAttribute)((int)VertexAttribute.TexCoord0 + ch);
+            if (!srcMesh.HasVertexAttribute(attr)) continue;
+            int dim = srcMesh.GetVertexAttributeDimension(attr);
             if (dim == 2) { uv2.Clear(); srcMesh.GetUVs(ch, uv2); if (uv2.Count == vc) dst.SetUVs(ch, uv2); }
             else if (dim == 3) { uv3.Clear(); srcMesh.GetUVs(ch, uv3); if (uv3.Count == vc) dst.SetUVs(ch, uv3); }
             else if (dim == 4) { uv4.Clear(); srcMesh.GetUVs(ch, uv4); if (uv4.Count == vc) dst.SetUVs(ch, uv4); }
         }
 
-        dst.bindposes = srcMesh.bindposes;
+        var bindposes = srcMesh.bindposes;
+        if (bindposes != null && bindposes.Length > 0)
+            dst.bindposes = bindposes;
+
         var bonesPerVert = srcMesh.GetBonesPerVertex();
         var allWeights = srcMesh.GetAllBoneWeights();
-        if (bonesPerVert.IsCreated && allWeights.IsCreated && bonesPerVert.Length == vc)
+        if (bonesPerVert.IsCreated && allWeights.IsCreated && bonesPerVert.Length == vc && allWeights.Length > 0)
         {
             dst.SetBoneWeights(bonesPerVert, allWeights);
         }
@@ -1981,6 +2318,13 @@ public class HairMeshColorChanger : EditorWindow
 
         for (int s = 0; s < origSubCount; s++)
         {
+            MeshTopology topo = srcMesh.GetTopology(s);
+            if (topo != MeshTopology.Triangles)
+            {
+                dst.SetIndices(srcMesh.GetIndices(s), topo, s, false);
+                continue;
+            }
+
             int[] origTris = srcMesh.GetTriangles(s);
             var remainTris = new List<int>(origTris.Length);
 
@@ -2014,19 +2358,26 @@ public class HairMeshColorChanger : EditorWindow
 
         dst.SetTriangles(splitTris, origSubCount, false);
 
-        // BlendShape 完全コピー
+        // BlendShape 完全コピー（マルチフレーム・重複名ガード対応）
         var dV = new Vector3[vc];
-        var dN = new Vector3[vc];
-        var dT = new Vector3[vc];
+        var dN = hasNormals ? new Vector3[vc] : null;
+        var dT = hasTangents ? new Vector3[vc] : null;
+        var usedShapeNames = new HashSet<string>();
         for (int bi = 0; bi < srcMesh.blendShapeCount; bi++)
         {
             string bsName = srcMesh.GetBlendShapeName(bi);
+            if (string.IsNullOrEmpty(bsName)) bsName = $"BlendShape_{bi}";
+            string uniqueName = bsName;
+            int suffix = 1;
+            while (!usedShapeNames.Add(uniqueName))
+                uniqueName = $"{bsName}_{suffix++}";
+
             int fc = srcMesh.GetBlendShapeFrameCount(bi);
             for (int fi = 0; fi < fc; fi++)
             {
                 float fw = srcMesh.GetBlendShapeFrameWeight(bi, fi);
                 srcMesh.GetBlendShapeFrameVertices(bi, fi, dV, dN, dT);
-                dst.AddBlendShapeFrame(bsName, fw, dV, dN, dT);
+                dst.AddBlendShapeFrame(uniqueName, fw, dV, dN, dT);
             }
         }
 

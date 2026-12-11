@@ -7,8 +7,10 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Unity.Collections;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
 
 /// <summary>
 /// Skinned Mesh Updater — Cocoa's Toolbox
@@ -51,6 +53,9 @@ public class SkinnedMeshUpdater : EditorWindow
         public int ParentFallbackCount;
         public int UnmatchedCount;
         public int SourceWeightedVertexCount;
+        public int MaxBonesPerVertex;
+        public int MissingTargetBoneSlots;
+        public bool UsedBoneNames;
         public bool UsedTransferFromReference;
     }
 
@@ -60,6 +65,7 @@ public class SkinnedMeshUpdater : EditorWindow
         public Mesh MeshData;
         public Transform[] Bones;
         public Transform RootBone;
+        public Transform ReferenceSmrTransform;
         public string[] MaterialNames;
     }
 
@@ -94,7 +100,9 @@ public class SkinnedMeshUpdater : EditorWindow
     private SkinnedMeshRenderer _previewSmr;
     private Mesh _originalSmrMeshBeforePreview;
     private Bounds _originalSmrLocalBoundsBeforePreview;
+    private float[] _originalBlendShapeWeightsBeforePreview;
     private Mesh _previewTempMesh;
+    private bool _isSceneGuiSubscribed = false;
 
     // 保存設定
     [SerializeField] private SaveMode _saveMode = SaveMode.CreateNewMesh;
@@ -103,7 +111,9 @@ public class SkinnedMeshUpdater : EditorWindow
 
     // FBXバックアップ復元用
     [SerializeField] private string _lastBackupTempPath = "";
+    [SerializeField] private string _lastBackupMetaTempPath = "";
     [SerializeField] private string _lastOverwrittenFbxAssetPath = "";
+    [SerializeField] private string _lastOverwrittenMeshName = "";
 
     // UIスクロール・ステータス
     [SerializeField] private Vector2 _scrollMain;
@@ -204,6 +214,20 @@ public class SkinnedMeshUpdater : EditorWindow
         AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
         EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
         EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+        EditorApplication.quitting -= OnEditorQuitting;
+        EditorApplication.quitting += OnEditorQuitting;
+        EditorApplication.hierarchyChanged -= OnHierarchyChanged;
+        EditorApplication.hierarchyChanged += OnHierarchyChanged;
+        EditorSceneManager.sceneSaving -= OnSceneSaving;
+        EditorSceneManager.sceneSaving += OnSceneSaving;
+        EditorSceneManager.sceneClosing -= OnSceneClosing;
+        EditorSceneManager.sceneClosing += OnSceneClosing;
+        PrefabStage.prefabSaving -= OnPrefabSaving;
+        PrefabStage.prefabSaving += OnPrefabSaving;
+        PrefabStage.prefabStageClosing -= OnPrefabStageClosing;
+        PrefabStage.prefabStageClosing += OnPrefabStageClosing;
+        Undo.undoRedoPerformed -= OnUndoRedoPerformed;
+        Undo.undoRedoPerformed += OnUndoRedoPerformed;
         RefreshAvailableSourceMeshes(autoSelectBestMatch: false);
     }
 
@@ -211,6 +235,13 @@ public class SkinnedMeshUpdater : EditorWindow
     {
         AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
         EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
+        EditorApplication.quitting -= OnEditorQuitting;
+        EditorApplication.hierarchyChanged -= OnHierarchyChanged;
+        EditorSceneManager.sceneSaving -= OnSceneSaving;
+        EditorSceneManager.sceneClosing -= OnSceneClosing;
+        PrefabStage.prefabSaving -= OnPrefabSaving;
+        PrefabStage.prefabStageClosing -= OnPrefabStageClosing;
+        Undo.undoRedoPerformed -= OnUndoRedoPerformed;
         StopPreview();
     }
 
@@ -230,13 +261,81 @@ public class SkinnedMeshUpdater : EditorWindow
             StopPreview();
     }
 
+    private void OnEditorQuitting()
+    {
+        StopPreview();
+    }
+
+    private void OnHierarchyChanged()
+    {
+        if (_isPreviewActive && (_previewSmr == null || !IsSceneObject(_previewSmr.gameObject)))
+        {
+            StopPreview();
+            Repaint();
+        }
+    }
+
+    private void OnSceneSaving(Scene scene, string path)
+    {
+        if (_isPreviewActive && (_previewSmr == null || _previewSmr.gameObject.scene == scene))
+        {
+            StopPreview();
+            SetStatus("シーン保存のためプレビューを自動終了し、元のメッシュに戻しました。", MessageType.Info);
+        }
+    }
+
+    private void OnSceneClosing(Scene scene, bool removingScene)
+    {
+        if (_isPreviewActive && (_previewSmr == null || _previewSmr.gameObject.scene == scene))
+        {
+            StopPreview();
+        }
+    }
+
+    private void OnPrefabSaving(GameObject prefabContentsRoot)
+    {
+        if (_isPreviewActive)
+        {
+            StopPreview();
+            SetStatus("Prefab保存のためプレビューを自動終了し、元のメッシュに戻しました。", MessageType.Info);
+        }
+    }
+
+    private void OnPrefabStageClosing(PrefabStage stage)
+    {
+        if (_isPreviewActive)
+        {
+            StopPreview();
+        }
+    }
+
+    private void OnUndoRedoPerformed()
+    {
+        if (_isPreviewActive)
+        {
+            if (_previewSmr == null ||
+                (_previewSmr.sharedMesh != _previewTempMesh && _previewSmr.sharedMesh != _originalSmrMeshBeforePreview))
+            {
+                StopPreview(restoreOriginalMesh: false);
+            }
+            Repaint();
+        }
+        else
+        {
+            _hasBoneSummary = false;
+            Repaint();
+        }
+    }
+
     public void SetTargetSmr(SkinnedMeshRenderer smr)
     {
         if (_targetSmr != smr)
         {
             StopPreview();
             _targetSmr = smr;
+            _hasBoneSummary = false;
             RefreshAvailableSourceMeshes(autoSelectBestMatch: true);
+            UpdateBoneSummaryPreview();
             if (GetSelectedSourceMesh() != null)
                 RunAutoAlignBones(silentIfAlreadyAligned: true);
         }
@@ -249,16 +348,17 @@ public class SkinnedMeshUpdater : EditorWindow
 
     private void OnGUI()
     {
-        // プレビュー中に対象SMRが削除された場合のクリーンアップ
-        if (_isPreviewActive && _previewSmr == null)
+        // プレビュー中に対象SMRが削除された、またはシーン外になった場合のクリーンアップ
+        if (_isPreviewActive && (_previewSmr == null || !IsSceneObject(_previewSmr.gameObject)))
         {
             StopPreview();
         }
 
-        _scrollMain = EditorGUILayout.BeginScrollView(_scrollMain);
-
         DrawHeader();
-        EditorGUILayout.Space(6f);
+        DrawActivePreviewBanner();
+        EditorGUILayout.Space(4f);
+
+        _scrollMain = EditorGUILayout.BeginScrollView(_scrollMain);
 
         DrawTargetAndSourceSection();
         EditorGUILayout.Space(8f);
@@ -285,6 +385,39 @@ public class SkinnedMeshUpdater : EditorWindow
             ExecuteSave();
             GUIUtility.ExitGUI();
         }
+    }
+
+    private void DrawActivePreviewBanner()
+    {
+        if (!_isPreviewActive || _previewSmr == null)
+            return;
+
+        EditorGUILayout.Space(4f);
+        Color prevBg = GUI.backgroundColor;
+        GUI.backgroundColor = _previewShowOriginal
+            ? new Color(1f, 0.88f, 0.55f, 1f)
+            : new Color(0.65f, 0.96f, 0.72f, 1f);
+
+        using (new EditorGUILayout.HorizontalScope("box"))
+        {
+            GUI.backgroundColor = prevBg;
+            string modeText = _previewShowOriginal ? "変更前の元Meshを表示中" : "補正後プレビューを表示中";
+            EditorGUILayout.LabelField($"👁 プレビュー中: {_previewSmr.name}（{modeText}）", EditorStyles.boldLabel);
+
+            if (GUILayout.Button(_previewShowOriginal ? "補正後へ" : "変更前へ", EditorStyles.miniButton, GUILayout.Width(64f)))
+            {
+                _previewShowOriginal = !_previewShowOriginal;
+                ApplyPreviewVisibilityState();
+            }
+
+            if (GUILayout.Button("終了", EditorStyles.miniButton, GUILayout.Width(44f)))
+            {
+                StopPreview();
+                SetStatus("プレビューを終了し、元のメッシュ表示に戻しました。", MessageType.Info);
+                GUIUtility.ExitGUI();
+            }
+        }
+        GUI.backgroundColor = prevBg;
     }
 
     private void DrawHeader()
@@ -314,7 +447,9 @@ public class SkinnedMeshUpdater : EditorWindow
             {
                 StopPreview();
                 _targetSmr = nextSmr;
+                _hasBoneSummary = false;
                 RefreshAvailableSourceMeshes(autoSelectBestMatch: true);
+                UpdateBoneSummaryPreview();
                 if (_targetSmr != null && GetSelectedSourceMesh() != null)
                 {
                     RunAutoAlignBones(silentIfAlreadyAligned: false);
@@ -366,8 +501,13 @@ public class SkinnedMeshUpdater : EditorWindow
                     UpdateBoneSummaryPreview();
                     if (_targetSmr != null)
                         RunAutoAlignBones(silentIfAlreadyAligned: false);
-                    if (_isPreviewActive && _autoUpdatePreview)
-                        StartOrUpdatePreview();
+                    if (_isPreviewActive)
+                    {
+                        if (_autoUpdatePreview && GetSelectedSourceMesh() != null && GetSelectedSourceMesh().vertexCount > 0)
+                            StartOrUpdatePreview();
+                        else
+                            StopPreview();
+                    }
                 }
             }
 
@@ -412,27 +552,65 @@ public class SkinnedMeshUpdater : EditorWindow
         var sb = new StringBuilder();
         sb.Append($"選択Mesh: {srcMesh.name}  ({srcMesh.vertexCount:N0} 頂点 / {triCount:N0} tris / SubMesh {srcMesh.subMeshCount} / BlendShape {srcMesh.blendShapeCount})");
 
+        if (_lastBoneSummary.MaxBonesPerVertex > 4)
+            sb.Append($" / 最大 {_lastBoneSummary.MaxBonesPerVertex} ボーン/頂点");
+
+        var warnings = new List<string>();
+        if (srcMesh.vertexCount == 0)
+            warnings.Add("選択中のメッシュは頂点数が 0 のため補正・保存できません。");
+
         if (_targetSmr != null)
         {
             int dstBoneCount = _targetSmr.bones != null ? _targetSmr.bones.Length : 0;
+            int targetMatCount = _targetSmr.sharedMaterials != null ? _targetSmr.sharedMaterials.Length : 0;
+
+            if (targetMatCount > 0 && srcMesh.subMeshCount != targetMatCount)
+            {
+                warnings.Add($"SubMesh数が対象SMRのマテリアルスロット数と一致していません（新Mesh: {srcMesh.subMeshCount} / 対象SMR: {targetMatCount}）。マテリアル割り当てを確認してください。");
+            }
+
             if (dstBoneCount == 0)
             {
                 sb.Append("\n対象SMRの bones 配列が空です（静的形状のみ補正されます）。");
             }
-            else if (_lastBoneSummary.SourceWeightedVertexCount == 0)
-            {
-                if (refMesh != null && HasAnyBoneWeights(refMesh))
-                    sb.Append($"\nボーンウェイト: 新Meshにウェイトがありません → 参照Mesh（{refMesh.name}）から自動転写可能");
-                else
-                    sb.Append("\nボーンウェイト: 新Meshにウェイトが含まれていません。");
-            }
             else
             {
-                sb.Append($"\nボーン対応: 直接一致 {_lastBoneSummary.DirectMatchCount}/{_lastBoneSummary.SourceBoneCount} (対象SMR側 {dstBoneCount} 本)");
-                if (_lastBoneSummary.ParentFallbackCount > 0)
-                    sb.Append($" / 親ボーン集約 {_lastBoneSummary.ParentFallbackCount} 本");
-                if (_lastBoneSummary.UnmatchedCount > 0)
-                    sb.Append($" / 未一致 {_lastBoneSummary.UnmatchedCount} 本");
+                if (_targetSmr.rootBone == null)
+                    warnings.Add("対象SMRの Root Bone が未設定です（フォールバック先には先頭の有効ボーンが使用されます）。");
+
+                if (_lastBoneSummary.MissingTargetBoneSlots > 0)
+                    warnings.Add($"対象SMRの bones 配列に欠損（null）スロットが {_lastBoneSummary.MissingTargetBoneSlots} 箇所含まれています。");
+
+                if (_lastBoneSummary.SourceWeightedVertexCount == 0)
+                {
+                    if (refMesh != null && HasAnyBoneWeights(refMesh))
+                        sb.Append($"\nボーンウェイト: 新Meshにウェイトがありません → 参照Mesh（{refMesh.name}）から自動転写可能");
+                    else
+                        sb.Append("\nボーンウェイト: 新Meshにウェイトが含まれていません。");
+                }
+                else if (!_lastBoneSummary.UsedBoneNames)
+                {
+                    sb.Append($"\nボーン対応: ボーン名情報なし（単独Mesh等 / 新Mesh bindposes: {_lastBoneSummary.SourceBoneCount} / 対象SMR: {dstBoneCount} 本）→ バインドポーズ位置/順序基準でフォールバック");
+                    if (_lastBoneSummary.SourceBoneCount != dstBoneCount)
+                        warnings.Add($"単独Meshのバインドポーズ数（{_lastBoneSummary.SourceBoneCount}）と対象SMRのボーン数（{dstBoneCount}）が異なります。可能であれば元の .fbx アセットを指定してください。");
+                }
+                else
+                {
+                    sb.Append($"\nボーン対応: 直接一致 {_lastBoneSummary.DirectMatchCount}/{_lastBoneSummary.SourceBoneCount} (対象SMR側 {dstBoneCount} 本)");
+                    if (_lastBoneSummary.ParentFallbackCount > 0)
+                        sb.Append($" / 親ボーン集約 {_lastBoneSummary.ParentFallbackCount} 本");
+                    if (_lastBoneSummary.UnmatchedCount > 0)
+                        sb.Append($" / 未一致 {_lastBoneSummary.UnmatchedCount} 本");
+
+                    if (_lastBoneSummary.DirectMatchCount == 0)
+                    {
+                        warnings.Add("新Meshと対象SMRの間で名前が直接一致するボーンが見つかりませんでした。Armature構造やボーン名を確認してください。");
+                    }
+                    else if (_lastBoneSummary.UnmatchedCount > 0)
+                    {
+                        warnings.Add($"対象SMRに一致しないボーンが {_lastBoneSummary.UnmatchedCount} 本あります（該当ウェイトは Root Bone 側へフォールバックされます）。");
+                    }
+                }
             }
         }
 
@@ -440,6 +618,12 @@ public class SkinnedMeshUpdater : EditorWindow
             sb.Append($"\nアセットパス: {srcPath}");
 
         EditorGUILayout.LabelField(sb.ToString(), WrapMiniStyle);
+
+        if (warnings.Count > 0)
+        {
+            EditorGUILayout.Space(2f);
+            EditorGUILayout.HelpBox(string.Join("\n", warnings), srcMesh.vertexCount == 0 ? MessageType.Error : MessageType.Warning);
+        }
     }
 
     // ─────────────────────────────────────────────────────────
@@ -450,7 +634,7 @@ public class SkinnedMeshUpdater : EditorWindow
     {
         bool changed = false;
         Mesh srcMesh = GetSelectedSourceMesh();
-        bool ready = _targetSmr != null && srcMesh != null;
+        bool ready = _targetSmr != null && srcMesh != null && srcMesh.vertexCount > 0;
 
         EditorGUILayout.LabelField("② 座標系・サイズ・ボーン補正", EditorStyles.boldLabel);
 
@@ -513,7 +697,10 @@ public class SkinnedMeshUpdater : EditorWindow
                 if (_uniformScale)
                 {
                     _scaleFactor = EditorGUILayout.FloatField("スケール倍率", _scaleFactor);
-                    if (Mathf.Abs(_scaleFactor) < 1e-7f) _scaleFactor = 1e-4f;
+                    if (float.IsNaN(_scaleFactor) || float.IsInfinity(_scaleFactor))
+                        _scaleFactor = 1f;
+                    else if (Mathf.Abs(_scaleFactor) < 1e-6f)
+                        _scaleFactor = _scaleFactor < 0f ? -1e-4f : 1e-4f;
                 }
                 else
                 {
@@ -524,14 +711,28 @@ public class SkinnedMeshUpdater : EditorWindow
                 if (nextUniform != _uniformScale)
                 {
                     if (nextUniform)
-                        _scaleFactor = _scaleXYZ.x;
+                    {
+                        float sx = _scaleXYZ.x;
+                        if (float.IsNaN(sx) || float.IsInfinity(sx)) sx = 1f;
+                        else if (Mathf.Abs(sx) < 1e-6f) sx = sx < 0f ? -1e-4f : 1e-4f;
+                        _scaleFactor = sx;
+                    }
                     else
+                    {
                         _scaleXYZ = new Vector3(_scaleFactor, _scaleFactor, _scaleFactor);
+                    }
                     _uniformScale = nextUniform;
                 }
 
                 if (EditorGUI.EndChangeCheck())
                     changed = true;
+            }
+
+            if (!_uniformScale && HasDegenerateScaleComponent(_scaleXYZ))
+            {
+                EditorGUILayout.HelpBox(
+                    "スケール (XYZ) に 0 または不正な値が含まれています。行列破綻を防ぐため、適用時は微小値へ自動クランプされます。",
+                    MessageType.Warning);
             }
 
             using (new EditorGUILayout.HorizontalScope())
@@ -606,7 +807,7 @@ public class SkinnedMeshUpdater : EditorWindow
     private void DrawPreviewSection(bool paramsChanged)
     {
         Mesh srcMesh = GetSelectedSourceMesh();
-        bool canPreview = _targetSmr != null && IsSceneObject(_targetSmr.gameObject) && srcMesh != null;
+        bool canPreview = _targetSmr != null && IsSceneObject(_targetSmr.gameObject) && srcMesh != null && srcMesh.vertexCount > 0;
 
         if (paramsChanged && _isPreviewActive && _autoUpdatePreview && canPreview)
         {
@@ -687,6 +888,7 @@ public class SkinnedMeshUpdater : EditorWindow
         Mesh srcMesh = GetSelectedSourceMesh();
         string srcAssetPath = srcMesh != null ? AssetDatabase.GetAssetPath(srcMesh) : "";
         bool isSourceFbxInAssets = IsEditableFbxAssetPath(srcAssetPath);
+        bool isReadOnlyFbx = isSourceFbxInAssets && IsFileReadOnly(Path.GetFullPath(srcAssetPath));
 
         EditorGUILayout.LabelField("④ 保存方法と実行", EditorStyles.boldLabel);
 
@@ -707,6 +909,7 @@ public class SkinnedMeshUpdater : EditorWindow
             {
                 string autoFolder = DetermineDefaultMeshSaveFolder(srcAssetPath);
                 string displayFolder = string.IsNullOrEmpty(_meshSaveFolder) ? autoFolder : _meshSaveFolder;
+                bool folderValid = IsValidAssetSaveFolderPath(displayFolder);
 
                 using (new EditorGUILayout.HorizontalScope())
                 {
@@ -737,6 +940,13 @@ public class SkinnedMeshUpdater : EditorWindow
                     }
                 }
 
+                if (!folderValid)
+                {
+                    EditorGUILayout.HelpBox(
+                        "保存先フォルダは \"Assets\" または \"Assets/...\" の有効な相対パスを指定してください。",
+                        MessageType.Warning);
+                }
+
                 if (srcMesh != null)
                 {
                     string baseName = StripUpdatedSuffix(srcMesh.name);
@@ -760,13 +970,23 @@ public class SkinnedMeshUpdater : EditorWindow
                         "「.mesh 形式で新規作成」を選ぶか、Assets フォルダ内の .fbx を指定してください。",
                         MessageType.Warning);
                 }
+                else if (isReadOnlyFbx)
+                {
+                    EditorGUILayout.HelpBox(
+                        $"上書き対象の FBX ファイルが読み取り専用（ReadOnly）のため上書きできません: {srcAssetPath}\n" +
+                        "ファイルの読み取り専用属性を解除するか、「.mesh 形式で新規作成」を使用してください。",
+                        MessageType.Error);
+                }
                 else
                 {
                     EditorGUILayout.LabelField($"上書き対象FBX: {srcAssetPath}", WrapMiniStyle);
-                    EditorGUILayout.LabelField(
-                        "※ .fbx.meta（GUID・SubAsset ID）と同FBX内の他メッシュを維持してBinary FBX 7400形式で上書きします。\n" +
-                        "※ 上書き前の元ファイルは Temp 内に自動バックアップされます。",
-                        WrapMiniStyle);
+                    string multiMeshNote = _availableSourceMeshes.Count > 1
+                        ? $"\n※ このFBXには {_availableSourceMeshes.Count} 個のメッシュが含まれます（他メッシュも維持して再書き出しします）。"
+                        : "";
+                    EditorGUILayout.HelpBox(
+                        "FBXファイルを直接上書きします（実行前に確認ダイアログが表示されます）。\n" +
+                        "・.fbx.meta（GUID・SubAsset ID）を維持し、上書き前の元ファイルは Temp 内に自動バックアップされます。" + multiMeshNote,
+                        MessageType.Warning);
                 }
 
                 _assignToSmrAfterSave = EditorGUILayout.ToggleLeft(
@@ -787,13 +1007,25 @@ public class SkinnedMeshUpdater : EditorWindow
 
             EditorGUILayout.Space(6f);
 
+            string currentFolderForCheck = string.IsNullOrEmpty(_meshSaveFolder)
+                ? DetermineDefaultMeshSaveFolder(srcAssetPath)
+                : _meshSaveFolder;
+            bool fbxWritable = isSourceFbxInAssets && !isReadOnlyFbx;
+
             bool canExecute = _targetSmr != null
                               && IsSceneObject(_targetSmr.gameObject)
                               && srcMesh != null
-                              && (_saveMode == SaveMode.CreateNewMesh || isSourceFbxInAssets);
+                              && srcMesh.vertexCount > 0
+                              && (_saveMode == SaveMode.CreateNewMesh
+                                  ? IsValidAssetSaveFolderPath(currentFolderForCheck)
+                                  : fbxWritable);
 
             using (new EditorGUI.DisabledScope(!canExecute))
             {
+                Color prevExecBg = GUI.backgroundColor;
+                if (_saveMode == SaveMode.OverwriteFbx && canExecute)
+                    GUI.backgroundColor = new Color(1f, 0.82f, 0.65f, 1f);
+
                 string execLabel = _saveMode == SaveMode.CreateNewMesh
                     ? "新しい .mesh を作成して更新"
                     : "FBX を上書き保存して更新";
@@ -802,6 +1034,8 @@ public class SkinnedMeshUpdater : EditorWindow
                 {
                     triggerSave = true;
                 }
+
+                GUI.backgroundColor = prevExecBg;
             }
         }
 
@@ -859,11 +1093,25 @@ public class SkinnedMeshUpdater : EditorWindow
 
         UpdateBoneSummaryPreview();
 
-        if (runAutoAlign && _targetSmr != null && GetSelectedSourceMesh() != null)
+        Mesh selected = GetSelectedSourceMesh();
+        if (selected == null)
+        {
+            if (_isPreviewActive) StopPreview();
+            SetStatus("指定されたアセット内に有効な Mesh が見つかりませんでした。", MessageType.Warning);
+            return;
+        }
+
+        if (runAutoAlign && _targetSmr != null)
         {
             RunAutoAlignBones(silentIfAlreadyAligned: false);
-            if (_isPreviewActive && _autoUpdatePreview)
+        }
+
+        if (_isPreviewActive)
+        {
+            if (_autoUpdatePreview && selected.vertexCount > 0)
                 StartOrUpdatePreview();
+            else
+                StopPreview();
         }
     }
 
@@ -928,10 +1176,16 @@ public class SkinnedMeshUpdater : EditorWindow
             }
             else
             {
+                var seen = new HashSet<Mesh>();
                 foreach (var smr in go.GetComponentsInChildren<SkinnedMeshRenderer>(true))
                 {
-                    if (smr != null && smr.sharedMesh != null && !_availableSourceMeshes.Contains(smr.sharedMesh))
+                    if (smr != null && smr.sharedMesh != null && seen.Add(smr.sharedMesh))
                         _availableSourceMeshes.Add(smr.sharedMesh);
+                }
+                foreach (var mf in go.GetComponentsInChildren<MeshFilter>(true))
+                {
+                    if (mf != null && mf.sharedMesh != null && seen.Add(mf.sharedMesh))
+                        _availableSourceMeshes.Add(mf.sharedMesh);
                 }
             }
 
@@ -1099,7 +1353,8 @@ public class SkinnedMeshUpdater : EditorWindow
             }
             else if (dstBones[i] != null)
             {
-                bindposes[i] = dstBones[i].worldToLocalMatrix * smrLocalToWorld;
+                Matrix4x4 computed = dstBones[i].worldToLocalMatrix * smrLocalToWorld;
+                bindposes[i] = IsValidBindposeMatrix(computed) ? computed : Matrix4x4.identity;
             }
             else
             {
@@ -1190,13 +1445,19 @@ public class SkinnedMeshUpdater : EditorWindow
 
         if (dstBones != null && dstBones.Length > 0 && TryResolveSourceBones(srcMesh, _sourceObject, out Transform[] srcBones, out SkinnedMeshRenderer srcSmr))
         {
-            int[] boneMap = BuildBoneIndexMap(srcBones, dstBones, out _, out _, out _);
+            // Procrustes解析では直接一致ボーンのみを使用（親フォールバック子ボーンによる位置歪みを防止）
+            int[] boneMap = BuildBoneIndexMap(srcBones, dstBones, out _, out _, out _, allowParentFallback: false);
             Matrix4x4[] srcBindposes = srcMesh.bindposes;
+            var usedDstIndices = new HashSet<int>();
 
             for (int j = 0; j < srcBones.Length; j++)
             {
                 int dstIdx = boneMap[j];
                 if (dstIdx < 0 || dstIdx >= dstBindposes.Length || srcBones[j] == null || dstBones[dstIdx] == null)
+                    continue;
+                if (!usedDstIndices.Add(dstIdx))
+                    continue;
+                if (!IsValidBindposeMatrix(dstBindposes[dstIdx]))
                     continue;
 
                 Vector3 pSrc;
@@ -1255,17 +1516,31 @@ public class SkinnedMeshUpdater : EditorWindow
             _rotationEuler = euler;
             _positionOffset = bestTrans;
 
-            if (!silentIfAlreadyAligned || !IsIdentityTransform())
+            float dstSpan = ComputePointCloudSpan(dstPoints);
+            float relativeRms = dstSpan > 1e-5f ? (bestRms / dstSpan) : bestRms;
+
+            if (!silentIfAlreadyAligned || !IsIdentityTransform() || relativeRms > 0.05f)
             {
-                SetStatus(
-                    $"共通ボーン {srcPoints.Count} 点から自動補正しました（回転: ({_rotationEuler.x:0.##}°, {_rotationEuler.y:0.##}°, {_rotationEuler.z:0.##}°) / スケール: ×{_scaleFactor:G5} / 誤差RMS: {bestRms:0.0000}）。",
-                    MessageType.Info);
+                if (relativeRms > 0.05f)
+                {
+                    SetStatus(
+                        $"共通ボーン {srcPoints.Count} 点から自動補正しましたが、ボーン位置誤差が大きめです（誤差RMS: {bestRms:0.0000} / 相対誤差: {relativeRms * 100f:0.#}%）。" +
+                        "ボーン構造やポーズ差異がある場合はプレビューで確認・微調整してください。",
+                        MessageType.Warning);
+                }
+                else
+                {
+                    SetStatus(
+                        $"共通ボーン {srcPoints.Count} 点から自動補正しました（回転: ({_rotationEuler.x:0.##}°, {_rotationEuler.y:0.##}°, {_rotationEuler.z:0.##}°) / スケール: ×{_scaleFactor:G5} / 誤差RMS: {bestRms:0.0000}）。",
+                        MessageType.Info);
+                }
             }
             return;
         }
 
         // ボーン数が少ない（1〜2本・アクセサリ等）またはボーンなしの場合は Bounds ＆ 形状サンプル併用フィット
-        if (refMesh != null && refMesh.vertexCount > 0)
+        if (refMesh != null && refMesh.vertexCount > 0 && srcMesh.vertexCount > 0
+            && srcMesh.bounds.size.sqrMagnitude >= 1e-12f && refMesh.bounds.size.sqrMagnitude >= 1e-12f)
         {
             Vector3? anchorSrc = srcPoints.Count > 0 ? srcPoints[0] : (Vector3?)null;
             Vector3? anchorDst = dstPoints.Count > 0 ? dstPoints[0] : (Vector3?)null;
@@ -1575,7 +1850,11 @@ public class SkinnedMeshUpdater : EditorWindow
 
         double[] maxEigVec = MaxEigenvectorSymmetric4x4(N);
         // maxEigVec = (w, x, y, z)
-        rotation = new Quaternion((float)maxEigVec[1], (float)maxEigVec[2], (float)maxEigVec[3], (float)maxEigVec[0]).normalized;
+        double qNormSq = maxEigVec[0] * maxEigVec[0] + maxEigVec[1] * maxEigVec[1] + maxEigVec[2] * maxEigVec[2] + maxEigVec[3] * maxEigVec[3];
+        if (double.IsNaN(qNormSq) || double.IsInfinity(qNormSq) || qNormSq < 1e-18)
+            rotation = Quaternion.identity;
+        else
+            rotation = new Quaternion((float)maxEigVec[1], (float)maxEigVec[2], (float)maxEigVec[3], (float)maxEigVec[0]).normalized;
 
         double dotSum = 0;
         for (int i = 0; i < n; i++)
@@ -1588,7 +1867,7 @@ public class SkinnedMeshUpdater : EditorWindow
         }
 
         scale = sumSrcSq > 1e-14 ? (float)(dotSum / sumSrcSq) : 1f;
-        if (scale <= 1e-6f) scale = 1f;
+        if (float.IsNaN(scale) || float.IsInfinity(scale) || scale <= 1e-6f) scale = 1f;
 
         translation = cDst - scale * (rotation * cSrc);
 
@@ -1629,9 +1908,13 @@ public class SkinnedMeshUpdater : EditorWindow
                     if (Math.Abs(apq) < 1e-15) continue;
 
                     double tau = (A[q, q] - A[p, p]) / (2.0 * apq);
-                    double t = tau >= 0.0
-                        ? 1.0 / (tau + Math.Sqrt(1.0 + tau * tau))
-                        : -1.0 / (-tau + Math.Sqrt(1.0 + tau * tau));
+                    double t;
+                    if (double.IsNaN(tau) || double.IsInfinity(tau))
+                        t = 0.0;
+                    else
+                        t = tau >= 0.0
+                            ? 1.0 / (tau + Math.Sqrt(1.0 + tau * tau))
+                            : -1.0 / (-tau + Math.Sqrt(1.0 + tau * tau));
                     double c = 1.0 / Math.Sqrt(1.0 + t * t);
                     double s = t * c;
 
@@ -1739,6 +2022,19 @@ public class SkinnedMeshUpdater : EditorWindow
         return false;
     }
 
+    private static float ComputePointCloudSpan(List<Vector3> pts)
+    {
+        if (pts == null || pts.Count < 2) return 0f;
+        Vector3 min = pts[0];
+        Vector3 max = pts[0];
+        for (int i = 1; i < pts.Count; i++)
+        {
+            min = Vector3.Min(min, pts[i]);
+            max = Vector3.Max(max, pts[i]);
+        }
+        return (max - min).magnitude;
+    }
+
     private static Vector3 ComputeCentroid(List<Vector3> pts)
     {
         if (pts == null || pts.Count == 0) return Vector3.zero;
@@ -1800,26 +2096,60 @@ public class SkinnedMeshUpdater : EditorWindow
             Mathf.Abs(v.z) < eps ? 0f : v.z);
     }
 
+    private static bool HasDegenerateScaleComponent(Vector3 s)
+    {
+        return float.IsNaN(s.x) || float.IsInfinity(s.x) || Mathf.Abs(s.x) < 1e-6f
+               || float.IsNaN(s.y) || float.IsInfinity(s.y) || Mathf.Abs(s.y) < 1e-6f
+               || float.IsNaN(s.z) || float.IsInfinity(s.z) || Mathf.Abs(s.z) < 1e-6f;
+    }
+
+    private static float SanitizeScaleAxis(float v)
+    {
+        if (float.IsNaN(v) || float.IsInfinity(v)) return 1f;
+        if (Mathf.Abs(v) < 1e-6f) return v < 0f ? -1e-4f : 1e-4f;
+        return v;
+    }
+
+    private static Vector3 SanitizeFiniteVector(Vector3 v)
+    {
+        return new Vector3(
+            float.IsNaN(v.x) || float.IsInfinity(v.x) ? 0f : v.x,
+            float.IsNaN(v.y) || float.IsInfinity(v.y) ? 0f : v.y,
+            float.IsNaN(v.z) || float.IsInfinity(v.z) ? 0f : v.z);
+    }
+
     private Vector3 GetCurrentScaleVector()
     {
-        return _uniformScale ? new Vector3(_scaleFactor, _scaleFactor, _scaleFactor) : _scaleXYZ;
+        if (_uniformScale)
+        {
+            float s = SanitizeScaleAxis(_scaleFactor);
+            return new Vector3(s, s, s);
+        }
+        return new Vector3(
+            SanitizeScaleAxis(_scaleXYZ.x),
+            SanitizeScaleAxis(_scaleXYZ.y),
+            SanitizeScaleAxis(_scaleXYZ.z));
     }
 
     private bool IsIdentityTransform()
     {
         Vector3 s = GetCurrentScaleVector();
         return !_mirrorX
-               && _rotationEuler.sqrMagnitude < 1e-4f
+               && SanitizeFiniteVector(_rotationEuler).sqrMagnitude < 1e-4f
                && (s - Vector3.one).sqrMagnitude < 1e-6f
-               && _positionOffset.sqrMagnitude < 1e-6f;
+               && SanitizeFiniteVector(_positionOffset).sqrMagnitude < 1e-6f;
     }
 
     private static Matrix4x4 BuildTransformMatrix(Vector3 eulerDeg, Vector3 scale, Vector3 offset, bool mirrorX)
     {
+        Vector3 safeEuler = SanitizeFiniteVector(eulerDeg);
+        Vector3 safeOffset = SanitizeFiniteVector(offset);
+        Vector3 safeScale = new Vector3(SanitizeScaleAxis(scale.x), SanitizeScaleAxis(scale.y), SanitizeScaleAxis(scale.z));
+
         Matrix4x4 f = mirrorX ? Matrix4x4.Scale(new Vector3(-1f, 1f, 1f)) : Matrix4x4.identity;
-        Matrix4x4 s = Matrix4x4.Scale(scale);
-        Matrix4x4 r = Matrix4x4.Rotate(Quaternion.Euler(eulerDeg));
-        Matrix4x4 t = Matrix4x4.Translate(offset);
+        Matrix4x4 s = Matrix4x4.Scale(safeScale);
+        Matrix4x4 r = Matrix4x4.Rotate(Quaternion.Euler(safeEuler));
+        Matrix4x4 t = Matrix4x4.Translate(safeOffset);
         return t * r * s * f;
     }
 
@@ -1857,17 +2187,36 @@ public class SkinnedMeshUpdater : EditorWindow
         Mesh srcMesh = GetSelectedSourceMesh();
         if (srcMesh == null) return;
 
+        Transform[] dstBones = _targetSmr != null ? _targetSmr.bones : null;
+        int missingSlots = 0;
+        if (dstBones != null)
+        {
+            for (int i = 0; i < dstBones.Length; i++)
+                if (dstBones[i] == null) missingSlots++;
+        }
+
         var summary = new BoneMappingSummary
         {
-            SourceWeightedVertexCount = CountWeightedVertices(srcMesh),
-            TargetBoneCount = _targetSmr != null && _targetSmr.bones != null ? _targetSmr.bones.Length : 0
+            SourceWeightedVertexCount = CountWeightedVertices(srcMesh, out int maxBpV),
+            MaxBonesPerVertex = maxBpV,
+            TargetBoneCount = dstBones != null ? dstBones.Length : 0,
+            MissingTargetBoneSlots = missingSlots
         };
 
-        if (_targetSmr != null && _targetSmr.bones != null && _targetSmr.bones.Length > 0 &&
-            TryResolveSourceBones(srcMesh, _sourceObject, out Transform[] srcBones, out _))
+        if (dstBones != null && dstBones.Length > 0)
         {
-            summary.SourceBoneCount = srcBones.Length;
-            BuildBoneIndexMap(srcBones, _targetSmr.bones, out summary.DirectMatchCount, out summary.ParentFallbackCount, out summary.UnmatchedCount);
+            if (TryResolveSourceBones(srcMesh, _sourceObject, out Transform[] srcBones, out _))
+            {
+                summary.UsedBoneNames = true;
+                summary.SourceBoneCount = srcBones.Length;
+                BuildBoneIndexMap(srcBones, dstBones, out summary.DirectMatchCount, out summary.ParentFallbackCount, out summary.UnmatchedCount);
+            }
+            else
+            {
+                summary.UsedBoneNames = false;
+                Matrix4x4[] srcBps = srcMesh.bindposes;
+                summary.SourceBoneCount = srcBps != null ? srcBps.Length : 0;
+            }
         }
 
         _lastBoneSummary = summary;
@@ -1876,14 +2225,15 @@ public class SkinnedMeshUpdater : EditorWindow
 
     /// <summary>
     /// srcBones[j] -> dstBones[i] のインデックス対応表を作成する。
-    /// 直接一致しないボーンは srcBone.parent を遡って最も近い親ボーンへ自動集約する。
+    /// allowParentFallback=true の場合、直接一致しないボーンは srcBone.parent を遡って最も近い親ボーンへ自動集約する。
     /// </summary>
     private static int[] BuildBoneIndexMap(
         Transform[] srcBones,
         Transform[] dstBones,
         out int directCount,
         out int parentFallbackCount,
-        out int unmatchedCount)
+        out int unmatchedCount,
+        bool allowParentFallback = true)
     {
         directCount = 0;
         parentFallbackCount = 0;
@@ -1940,9 +2290,25 @@ public class SkinnedMeshUpdater : EditorWindow
             }
 
             string norm = NormalizeBoneName(sb.name);
-            if (normMap.TryGetValue(norm, out var normCandidates) && normCandidates.Count == 1)
+            if (normMap.TryGetValue(norm, out var normCandidates))
             {
-                return normCandidates[0];
+                if (normCandidates.Count == 1)
+                    return normCandidates[0];
+
+                string normParent = sb.parent != null ? NormalizeBoneName(sb.parent.name) : "";
+                int matchedByParent = -1;
+                int parentMatches = 0;
+                foreach (int c in normCandidates)
+                {
+                    string dstNormParent = dstBones[c].parent != null ? NormalizeBoneName(dstBones[c].parent.name) : "";
+                    if (string.Equals(normParent, dstNormParent, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchedByParent = c;
+                        parentMatches++;
+                    }
+                }
+                if (parentMatches == 1)
+                    return matchedByParent;
             }
 
             return -1;
@@ -1962,6 +2328,12 @@ public class SkinnedMeshUpdater : EditorWindow
             {
                 map[j] = direct;
                 directCount++;
+                continue;
+            }
+
+            if (!allowParentFallback)
+            {
+                unmatchedCount++;
                 continue;
             }
 
@@ -2007,7 +2379,7 @@ public class SkinnedMeshUpdater : EditorWindow
     private Mesh BuildAlignedMesh(Mesh sourceMesh, string outputName, out BoneMappingSummary summary)
     {
         summary = default;
-        if (sourceMesh == null) return null;
+        if (sourceMesh == null || sourceMesh.vertexCount <= 0) return null;
 
         Mesh refMesh = ResolveReferenceMesh(sourceMesh, out _);
         Matrix4x4 cMat = BuildTransformMatrix(_rotationEuler, GetCurrentScaleVector(), _positionOffset, _mirrorX);
@@ -2017,129 +2389,138 @@ public class SkinnedMeshUpdater : EditorWindow
         linearMat.m03 = linearMat.m13 = linearMat.m23 = 0f;
         float det = linearMat.determinant;
         bool flipWinding = det < 0f;
-        float absDetCbrt = Mathf.Pow(Mathf.Max(Mathf.Abs(det), 1e-18f), 1f / 3f);
+        bool hasValidLinearDet = !float.IsNaN(det) && !float.IsInfinity(det) && Mathf.Abs(det) > 1e-18f;
+        float absDetCbrt = hasValidLinearDet ? Mathf.Pow(Mathf.Abs(det), 1f / 3f) : 1f;
 
-        Matrix4x4 normalMat = Mathf.Abs(det) > 1e-18f ? linearMat.inverse.transpose : Matrix4x4.identity;
+        Matrix4x4 normalMat = hasValidLinearDet ? linearMat.inverse.transpose : Matrix4x4.identity;
         // BlendShape法線・接線デルタ用（スケール倍率を除去して単位長スケールを保持）
         Matrix4x4 unitNormalDeltaMat = ScaleMatrix3x3(normalMat, absDetCbrt);
-        Matrix4x4 unitTangentDeltaMat = ScaleMatrix3x3(linearMat, 1f / absDetCbrt);
+        Matrix4x4 unitTangentDeltaMat = hasValidLinearDet ? ScaleMatrix3x3(linearMat, 1f / absDetCbrt) : Matrix4x4.identity;
 
         int vertexCount = sourceMesh.vertexCount;
         var outMesh = new Mesh
         {
             name = outputName,
-            indexFormat = vertexCount > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16
+            indexFormat = (vertexCount >= 65535 || sourceMesh.indexFormat == IndexFormat.UInt32) ? IndexFormat.UInt32 : IndexFormat.UInt16
         };
 
-        // 1. 頂点座標
-        Vector3[] srcVerts = sourceMesh.vertices;
-        Vector3[] dstVerts = new Vector3[vertexCount];
-        for (int i = 0; i < vertexCount; i++)
-            dstVerts[i] = cMat.MultiplyPoint3x4(srcVerts[i]);
-        outMesh.vertices = dstVerts;
-
-        // 2. 法線
-        Vector3[] srcNormals = sourceMesh.normals;
-        Vector3[] dstNormals = null;
-        if (!_recalculateNormals && srcNormals != null && srcNormals.Length == vertexCount)
+        try
         {
-            dstNormals = new Vector3[vertexCount];
+            // 1. 頂点座標
+            Vector3[] srcVerts = sourceMesh.vertices;
+            Vector3[] dstVerts = new Vector3[vertexCount];
             for (int i = 0; i < vertexCount; i++)
+                dstVerts[i] = cMat.MultiplyPoint3x4(srcVerts[i]);
+            outMesh.vertices = dstVerts;
+
+            // 2. 法線
+            Vector3[] srcNormals = sourceMesh.normals;
+            Vector3[] dstNormals = null;
+            if (!_recalculateNormals && srcNormals != null && srcNormals.Length == vertexCount)
             {
-                Vector3 n = normalMat.MultiplyVector(srcNormals[i]);
-                float magSq = n.sqrMagnitude;
-                dstNormals[i] = magSq > 1e-16f ? (n / Mathf.Sqrt(magSq)) : Vector3.zero;
-            }
-            outMesh.normals = dstNormals;
-        }
-
-        // 3. 頂点カラー & 全8チャンネルUV（2D/3D/4D維持）
-        Color32[] colors = sourceMesh.colors32;
-        if (colors != null && colors.Length == vertexCount)
-            outMesh.colors32 = colors;
-
-        CopyAllUVChannels(sourceMesh, outMesh);
-
-        // 4. サブメッシュ＆インデックス（ミラー反転時は面の巻き順を反転）
-        int subMeshCount = Mathf.Max(1, sourceMesh.subMeshCount);
-        outMesh.subMeshCount = subMeshCount;
-        for (int s = 0; s < sourceMesh.subMeshCount; s++)
-        {
-            MeshTopology topo = sourceMesh.GetTopology(s);
-            int[] indices = sourceMesh.GetIndices(s, true);
-            if (flipWinding)
-                FlipTopologyWindingInPlace(indices, topo);
-            outMesh.SetIndices(indices, topo, s, true, 0);
-        }
-
-        if (_recalculateNormals || dstNormals == null)
-        {
-            outMesh.RecalculateNormals();
-            dstNormals = outMesh.normals;
-        }
-
-        // 5. Tangent（ミラー時は w の符号も反転）
-        Vector4[] srcTangents = sourceMesh.tangents;
-        if (!_recalculateTangents && srcTangents != null && srcTangents.Length == vertexCount)
-        {
-            float wSign = flipWinding ? -1f : 1f;
-            Vector4[] dstTangents = new Vector4[vertexCount];
-            for (int i = 0; i < vertexCount; i++)
-            {
-                Vector4 st = srcTangents[i];
-                Vector3 tDir = linearMat.MultiplyVector(new Vector3(st.x, st.y, st.z));
-                if (dstNormals != null && i < dstNormals.Length)
+                dstNormals = new Vector3[vertexCount];
+                for (int i = 0; i < vertexCount; i++)
                 {
-                    Vector3 n = dstNormals[i];
-                    tDir -= Vector3.Dot(tDir, n) * n;
+                    Vector3 n = normalMat.MultiplyVector(srcNormals[i]);
+                    float magSq = n.sqrMagnitude;
+                    dstNormals[i] = magSq > 1e-16f ? (n / Mathf.Sqrt(magSq)) : Vector3.zero;
                 }
-                float magSq = tDir.sqrMagnitude;
-                if (magSq > 1e-16f) tDir /= Mathf.Sqrt(magSq);
-                dstTangents[i] = new Vector4(tDir.x, tDir.y, tDir.z, st.w * wSign);
+                outMesh.normals = dstNormals;
             }
-            outMesh.tangents = dstTangents;
-        }
-        else if (_recalculateTangents)
-        {
-            outMesh.RecalculateTangents();
-        }
 
-        // 6. BlendShape（マルチフレーム対応）
-        int bsCount = sourceMesh.blendShapeCount;
-        if (bsCount > 0)
-        {
-            var dv = new Vector3[vertexCount];
-            var dn = new Vector3[vertexCount];
-            var dt = new Vector3[vertexCount];
-            var outDv = new Vector3[vertexCount];
-            var outDn = new Vector3[vertexCount];
-            var outDt = new Vector3[vertexCount];
+            // 3. 頂点カラー & 全8チャンネルUV（2D/3D/4D維持）
+            Color32[] colors = sourceMesh.colors32;
+            if (colors != null && colors.Length == vertexCount)
+                outMesh.colors32 = colors;
 
-            for (int b = 0; b < bsCount; b++)
+            CopyAllUVChannels(sourceMesh, outMesh);
+
+            // 4. サブメッシュ＆インデックス（ミラー反転時は面の巻き順を反転）
+            int subMeshCount = Mathf.Max(1, sourceMesh.subMeshCount);
+            outMesh.subMeshCount = subMeshCount;
+            for (int s = 0; s < sourceMesh.subMeshCount; s++)
             {
-                string shapeName = sourceMesh.GetBlendShapeName(b);
-                int frameCount = sourceMesh.GetBlendShapeFrameCount(b);
-                for (int f = 0; f < frameCount; f++)
-                {
-                    float weight = sourceMesh.GetBlendShapeFrameWeight(b, f);
-                    sourceMesh.GetBlendShapeFrameVertices(b, f, dv, dn, dt);
+                MeshTopology topo = sourceMesh.GetTopology(s);
+                int[] indices = sourceMesh.GetIndices(s, true);
+                if (flipWinding)
+                    FlipTopologyWindingInPlace(indices, topo);
+                outMesh.SetIndices(indices, topo, s, true, 0);
+            }
 
-                    for (int v = 0; v < vertexCount; v++)
+            if (_recalculateNormals || dstNormals == null)
+            {
+                outMesh.RecalculateNormals();
+                dstNormals = outMesh.normals;
+            }
+
+            // 5. Tangent（ミラー時は w の符号も反転）
+            Vector4[] srcTangents = sourceMesh.tangents;
+            if (!_recalculateTangents && srcTangents != null && srcTangents.Length == vertexCount)
+            {
+                float wSign = flipWinding ? -1f : 1f;
+                Vector4[] dstTangents = new Vector4[vertexCount];
+                for (int i = 0; i < vertexCount; i++)
+                {
+                    Vector4 st = srcTangents[i];
+                    Vector3 tDir = linearMat.MultiplyVector(new Vector3(st.x, st.y, st.z));
+                    if (dstNormals != null && i < dstNormals.Length)
                     {
-                        outDv[v] = linearMat.MultiplyVector(dv[v]);
-                        outDn[v] = unitNormalDeltaMat.MultiplyVector(dn[v]);
-                        outDt[v] = unitTangentDeltaMat.MultiplyVector(dt[v]);
+                        Vector3 n = dstNormals[i];
+                        tDir -= Vector3.Dot(tDir, n) * n;
                     }
-                    outMesh.AddBlendShapeFrame(shapeName, weight, outDv, outDn, outDt);
+                    float magSq = tDir.sqrMagnitude;
+                    if (magSq > 1e-16f) tDir /= Mathf.Sqrt(magSq);
+                    dstTangents[i] = new Vector4(tDir.x, tDir.y, tDir.z, st.w * wSign);
+                }
+                outMesh.tangents = dstTangents;
+            }
+            else if (_recalculateTangents)
+            {
+                outMesh.RecalculateTangents();
+            }
+
+            // 6. BlendShape（マルチフレーム対応）
+            int bsCount = sourceMesh.blendShapeCount;
+            if (bsCount > 0)
+            {
+                var dv = new Vector3[vertexCount];
+                var dn = new Vector3[vertexCount];
+                var dt = new Vector3[vertexCount];
+                var outDv = new Vector3[vertexCount];
+                var outDn = new Vector3[vertexCount];
+                var outDt = new Vector3[vertexCount];
+
+                for (int b = 0; b < bsCount; b++)
+                {
+                    string shapeName = sourceMesh.GetBlendShapeName(b);
+                    int frameCount = sourceMesh.GetBlendShapeFrameCount(b);
+                    for (int f = 0; f < frameCount; f++)
+                    {
+                        float weight = sourceMesh.GetBlendShapeFrameWeight(b, f);
+                        sourceMesh.GetBlendShapeFrameVertices(b, f, dv, dn, dt);
+
+                        for (int v = 0; v < vertexCount; v++)
+                        {
+                            outDv[v] = linearMat.MultiplyVector(dv[v]);
+                            outDn[v] = unitNormalDeltaMat.MultiplyVector(dn[v]);
+                            outDt[v] = unitTangentDeltaMat.MultiplyVector(dt[v]);
+                        }
+                        outMesh.AddBlendShapeFrame(shapeName, weight, outDv, outDn, outDt);
+                    }
                 }
             }
+
+            // 7. ボーンウェイト＆バインドポーズ
+            ApplyBonesAndBindposes(sourceMesh, refMesh, dstVerts, outMesh, out summary);
+
+            outMesh.RecalculateBounds();
+            return outMesh;
         }
-
-        // 7. ボーンウェイト＆バインドポーズ
-        ApplyBonesAndBindposes(sourceMesh, refMesh, dstVerts, outMesh, out summary);
-
-        outMesh.RecalculateBounds();
-        return outMesh;
+        catch
+        {
+            DestroyImmediate(outMesh);
+            throw;
+        }
     }
 
     private void ApplyBonesAndBindposes(
@@ -2149,13 +2530,23 @@ public class SkinnedMeshUpdater : EditorWindow
         Mesh outMesh,
         out BoneMappingSummary summary)
     {
+        Transform[] targetSmrBones = _targetSmr != null ? _targetSmr.bones : null;
+        int missingSlots = 0;
+        if (targetSmrBones != null)
+        {
+            for (int i = 0; i < targetSmrBones.Length; i++)
+                if (targetSmrBones[i] == null) missingSlots++;
+        }
+
         summary = new BoneMappingSummary
         {
-            SourceWeightedVertexCount = CountWeightedVertices(sourceMesh),
-            TargetBoneCount = _targetSmr != null && _targetSmr.bones != null ? _targetSmr.bones.Length : 0
+            SourceWeightedVertexCount = CountWeightedVertices(sourceMesh, out int maxBpV),
+            MaxBonesPerVertex = maxBpV,
+            TargetBoneCount = targetSmrBones != null ? targetSmrBones.Length : 0,
+            MissingTargetBoneSlots = missingSlots
         };
 
-        if (!_fixBonesAndBindposes || _targetSmr == null || _targetSmr.bones == null || _targetSmr.bones.Length == 0)
+        if (!_fixBonesAndBindposes || _targetSmr == null || targetSmrBones == null || targetSmrBones.Length == 0)
         {
             // ボーン補正OFF時は元メッシュのウェイトとバインドポーズをそのままコピー
             CopyRawBoneWeights(sourceMesh, outMesh);
@@ -2164,25 +2555,25 @@ public class SkinnedMeshUpdater : EditorWindow
             return;
         }
 
-        Transform[] dstBones = _targetSmr.bones;
+        Transform[] dstBones = targetSmrBones;
         int dstBoneCount = dstBones.Length;
         Matrix4x4[] targetBindposes = BuildTargetReferenceBindposes(referenceMesh);
+        int defaultFallbackIdx = FindRootBoneIndexInArray(dstBones, _targetSmr.rootBone);
 
         // 新メッシュにウェイトが全くない場合、オプションONかつ参照メッシュにウェイトがあれば最近傍転写
         if (summary.SourceWeightedVertexCount == 0)
         {
             if (_transferWeightsWhenMissing && referenceMesh != null && HasAnyBoneWeights(referenceMesh))
             {
-                TransferNearestBoneWeights(referenceMesh, alignedVertices, dstBoneCount, outMesh);
+                TransferNearestBoneWeights(referenceMesh, alignedVertices, dstBoneCount, defaultFallbackIdx, outMesh);
                 outMesh.bindposes = targetBindposes;
                 summary.UsedTransferFromReference = true;
                 summary.DirectMatchCount = dstBoneCount;
                 return;
             }
 
-            // 参照もない場合は rootBone または 0番ボーンへ 100% ウェイトを付与してスキニング消失を防止
-            int fallbackBone = FindRootBoneIndexInArray(dstBones, _targetSmr.rootBone);
-            AssignUniformSingleBoneWeight(outMesh, alignedVertices.Length, fallbackBone);
+            // 参照もない場合は rootBone または先頭有効ボーンへ 100% ウェイトを付与してスキニング消失を防止
+            AssignUniformSingleBoneWeight(outMesh, alignedVertices.Length, defaultFallbackIdx);
             outMesh.bindposes = targetBindposes;
             return;
         }
@@ -2191,19 +2582,20 @@ public class SkinnedMeshUpdater : EditorWindow
         int[] boneMap;
         if (TryResolveSourceBones(sourceMesh, _sourceObject, out Transform[] srcBones, out _))
         {
+            summary.UsedBoneNames = true;
             summary.SourceBoneCount = srcBones.Length;
             boneMap = BuildBoneIndexMap(srcBones, dstBones, out summary.DirectMatchCount, out summary.ParentFallbackCount, out summary.UnmatchedCount);
         }
         else
         {
             // 単独 .mesh 等でボーン名が取得できない場合はバインドポーズ位置またはインデックス順で対応付け
+            summary.UsedBoneNames = false;
             Matrix4x4[] srcBps = sourceMesh.bindposes;
             int srcCount = srcBps != null ? srcBps.Length : dstBoneCount;
             summary.SourceBoneCount = srcCount;
             boneMap = BuildPositionBasedBoneMapFallback(srcBps, targetBindposes, dstBoneCount, out summary.DirectMatchCount);
         }
 
-        int defaultFallbackIdx = FindRootBoneIndexInArray(dstBones, _targetSmr.rootBone);
         RemapMeshBoneWeights(sourceMesh, outMesh, boneMap, dstBoneCount, defaultFallbackIdx);
         outMesh.bindposes = targetBindposes;
     }
@@ -2213,7 +2605,7 @@ public class SkinnedMeshUpdater : EditorWindow
         matched = 0;
         int srcLen = srcBindposes != null ? srcBindposes.Length : 0;
         int[] map = new int[srcLen];
-        if (srcLen == 0) return map;
+        if (srcLen == 0 || dstCount <= 0) return map;
 
         if (srcLen == dstCount)
         {
@@ -2224,25 +2616,44 @@ public class SkinnedMeshUpdater : EditorWindow
 
         Matrix4x4 cMat = BuildTransformMatrix(_rotationEuler, GetCurrentScaleVector(), _positionOffset, _mirrorX);
         Vector3[] dstHeads = new Vector3[dstCount];
+        bool[] dstValid = new bool[dstCount];
         for (int i = 0; i < dstCount; i++)
         {
-            Matrix4x4 inv = dstBindposes[i].inverse;
-            dstHeads[i] = new Vector3(inv.m03, inv.m13, inv.m23);
+            if (dstBindposes != null && i < dstBindposes.Length && IsValidBindposeMatrix(dstBindposes[i]))
+            {
+                Matrix4x4 inv = dstBindposes[i].inverse;
+                dstHeads[i] = new Vector3(inv.m03, inv.m13, inv.m23);
+                dstValid[i] = true;
+            }
         }
 
         for (int j = 0; j < srcLen; j++)
         {
+            if (!IsValidBindposeMatrix(srcBindposes[j]))
+            {
+                map[j] = Mathf.Clamp(j, 0, dstCount - 1);
+                continue;
+            }
+
             Matrix4x4 invS = srcBindposes[j].inverse;
             Vector3 p = cMat.MultiplyPoint3x4(new Vector3(invS.m03, invS.m13, invS.m23));
-            int best = 0;
+            int best = -1;
             float bestD2 = float.MaxValue;
             for (int i = 0; i < dstCount; i++)
             {
+                if (!dstValid[i]) continue;
                 float d2 = (dstHeads[i] - p).sqrMagnitude;
                 if (d2 < bestD2) { bestD2 = d2; best = i; }
             }
-            map[j] = best;
-            matched++;
+            if (best >= 0)
+            {
+                map[j] = best;
+                matched++;
+            }
+            else
+            {
+                map[j] = Mathf.Clamp(j, 0, dstCount - 1);
+            }
         }
         return map;
     }
@@ -2262,12 +2673,15 @@ public class SkinnedMeshUpdater : EditorWindow
 
     private static void RemapMeshBoneWeights(Mesh srcMesh, Mesh dstMesh, int[] boneMap, int dstBoneCount, int fallbackBoneIndex)
     {
+        int vCount = srcMesh.vertexCount;
+        if (vCount <= 0 || dstBoneCount <= 0) return;
+
+        fallbackBoneIndex = Mathf.Clamp(fallbackBoneIndex, 0, dstBoneCount - 1);
         NativeArray<byte> srcCounts = srcMesh.GetBonesPerVertex();
         NativeArray<BoneWeight1> srcWeights = srcMesh.GetAllBoneWeights();
 
-        int vCount = srcMesh.vertexCount;
         var outCountsList = new byte[vCount];
-        var outWeightsList = new List<BoneWeight1>(srcWeights.Length);
+        var outWeightsList = new List<BoneWeight1>(Mathf.Max(srcWeights.Length, vCount));
         var tempPerVertex = new List<BoneWeight1>(8);
 
         int cursor = 0;
@@ -2279,9 +2693,9 @@ public class SkinnedMeshUpdater : EditorWindow
             for (int k = 0; k < count && cursor < srcWeights.Length; k++, cursor++)
             {
                 BoneWeight1 bw = srcWeights[cursor];
-                if (bw.weight <= 0f) continue;
+                if (float.IsNaN(bw.weight) || float.IsInfinity(bw.weight) || bw.weight <= 0f) continue;
 
-                int mapped = (bw.boneIndex >= 0 && bw.boneIndex < boneMap.Length) ? boneMap[bw.boneIndex] : -1;
+                int mapped = (boneMap != null && bw.boneIndex >= 0 && bw.boneIndex < boneMap.Length) ? boneMap[bw.boneIndex] : -1;
                 if (mapped < 0 || mapped >= dstBoneCount)
                     mapped = fallbackBoneIndex;
 
@@ -2311,19 +2725,25 @@ public class SkinnedMeshUpdater : EditorWindow
             }
             else
             {
-                // ウェイト降順ソート＆正規化
+                // ウェイト降順ソート＆上限255件へ切り詰め後に正規化
                 tempPerVertex.Sort((a, b) => b.weight.CompareTo(a.weight));
+                int keepCount = Mathf.Min(tempPerVertex.Count, 255);
                 float sum = 0f;
-                for (int m = 0; m < tempPerVertex.Count; m++) sum += tempPerVertex[m].weight;
+                for (int m = 0; m < keepCount; m++) sum += tempPerVertex[m].weight;
                 if (sum > 1e-8f)
                 {
                     float inv = 1f / sum;
-                    for (int m = 0; m < tempPerVertex.Count; m++)
+                    for (int m = 0; m < keepCount; m++)
                     {
                         var item = tempPerVertex[m];
                         item.weight *= inv;
                         tempPerVertex[m] = item;
                     }
+                }
+                else
+                {
+                    tempPerVertex.Clear();
+                    tempPerVertex.Add(new BoneWeight1 { boneIndex = fallbackBoneIndex, weight = 1f });
                 }
             }
 
@@ -2341,9 +2761,19 @@ public class SkinnedMeshUpdater : EditorWindow
     /// <summary>
     /// 参照メッシュの各頂点から空間グリッドで最近傍頂点を高速検索し、ボーンウェイトを転写する。
     /// </summary>
-    private static void TransferNearestBoneWeights(Mesh refMesh, Vector3[] alignedVerts, int dstBoneCount, Mesh outMesh)
+    private static void TransferNearestBoneWeights(Mesh refMesh, Vector3[] alignedVerts, int dstBoneCount, int fallbackBoneIndex, Mesh outMesh)
     {
+        if (refMesh == null || alignedVerts == null || alignedVerts.Length == 0 || dstBoneCount <= 0)
+            return;
+
+        fallbackBoneIndex = Mathf.Clamp(fallbackBoneIndex, 0, dstBoneCount - 1);
         Vector3[] refVerts = refMesh.vertices;
+        if (refVerts == null || refVerts.Length == 0)
+        {
+            AssignUniformSingleBoneWeight(outMesh, alignedVerts.Length, fallbackBoneIndex);
+            return;
+        }
+
         NativeArray<byte> refCounts = refMesh.GetBonesPerVertex();
         NativeArray<BoneWeight1> refWeights = refMesh.GetAllBoneWeights();
 
@@ -2376,6 +2806,7 @@ public class SkinnedMeshUpdater : EditorWindow
         int dstVCount = alignedVerts.Length;
         byte[] outCounts = new byte[dstVCount];
         var outWeights = new List<BoneWeight1>(dstVCount * 4);
+        var tempPerVertex = new List<BoneWeight1>(8);
 
         for (int v = 0; v < dstVCount; v++)
         {
@@ -2419,24 +2850,48 @@ public class SkinnedMeshUpdater : EditorWindow
                 }
             }
 
+            tempPerVertex.Clear();
             int wCount = (nearestIdx >= 0 && nearestIdx < refCounts.Length) ? refCounts[nearestIdx] : 0;
             int wOffset = nearestIdx >= 0 ? refWeightOffsets[nearestIdx] : 0;
-            byte added = 0;
-            for (int k = 0; k < wCount; k++)
+            for (int k = 0; k < wCount && (wOffset + k) < refWeights.Length; k++)
             {
                 BoneWeight1 bw = refWeights[wOffset + k];
-                if (bw.boneIndex >= 0 && bw.boneIndex < dstBoneCount && bw.weight > 0f)
+                if (bw.boneIndex >= 0 && bw.boneIndex < dstBoneCount && !float.IsNaN(bw.weight) && !float.IsInfinity(bw.weight) && bw.weight > 0f)
                 {
-                    outWeights.Add(bw);
-                    added++;
+                    tempPerVertex.Add(bw);
                 }
             }
 
-            if (added == 0)
+            if (tempPerVertex.Count == 0)
             {
-                outWeights.Add(new BoneWeight1 { boneIndex = 0, weight = 1f });
-                added = 1;
+                tempPerVertex.Add(new BoneWeight1 { boneIndex = fallbackBoneIndex, weight = 1f });
             }
+            else
+            {
+                tempPerVertex.Sort((a, b) => b.weight.CompareTo(a.weight));
+                int keepCount = Mathf.Min(tempPerVertex.Count, 255);
+                float sum = 0f;
+                for (int m = 0; m < keepCount; m++) sum += tempPerVertex[m].weight;
+                if (sum > 1e-8f)
+                {
+                    float inv = 1f / sum;
+                    for (int m = 0; m < keepCount; m++)
+                    {
+                        var item = tempPerVertex[m];
+                        item.weight *= inv;
+                        tempPerVertex[m] = item;
+                    }
+                }
+                else
+                {
+                    tempPerVertex.Clear();
+                    tempPerVertex.Add(new BoneWeight1 { boneIndex = fallbackBoneIndex, weight = 1f });
+                }
+            }
+
+            byte added = (byte)Mathf.Min(tempPerVertex.Count, 255);
+            for (int m = 0; m < added; m++)
+                outWeights.Add(tempPerVertex[m]);
             outCounts[v] = added;
         }
 
@@ -2455,6 +2910,7 @@ public class SkinnedMeshUpdater : EditorWindow
 
     private static void AssignUniformSingleBoneWeight(Mesh outMesh, int vertexCount, int boneIndex)
     {
+        if (vertexCount <= 0) return;
         byte[] counts = new byte[vertexCount];
         BoneWeight1[] weights = new BoneWeight1[vertexCount];
         for (int i = 0; i < vertexCount; i++)
@@ -2475,13 +2931,18 @@ public class SkinnedMeshUpdater : EditorWindow
             dst.SetBoneWeights(counts, weights);
     }
 
-    private static int CountWeightedVertices(Mesh m)
+    private static int CountWeightedVertices(Mesh m, out int maxBonesPerVertex)
     {
+        maxBonesPerVertex = 0;
         if (m == null) return 0;
         NativeArray<byte> counts = m.GetBonesPerVertex();
         int nonZero = 0;
         for (int i = 0; i < counts.Length; i++)
-            if (counts[i] > 0) nonZero++;
+        {
+            byte c = counts[i];
+            if (c > 0) nonZero++;
+            if (c > maxBonesPerVertex) maxBonesPerVertex = c;
+        }
         return nonZero;
     }
 
@@ -2557,8 +3018,11 @@ public class SkinnedMeshUpdater : EditorWindow
         int total = 0;
         for (int s = 0; s < m.subMeshCount; s++)
         {
-            if (m.GetTopology(s) == MeshTopology.Triangles)
+            MeshTopology topo = m.GetTopology(s);
+            if (topo == MeshTopology.Triangles)
                 total += (int)m.GetIndexCount(s) / 3;
+            else if (topo == MeshTopology.Quads)
+                total += ((int)m.GetIndexCount(s) / 4) * 2;
         }
         return total;
     }
@@ -2567,10 +3031,123 @@ public class SkinnedMeshUpdater : EditorWindow
     //  リアルタイムプレビュー制御
     // ─────────────────────────────────────────────────────────
 
+    private static float[] CaptureBlendShapeWeights(SkinnedMeshRenderer smr, Mesh mesh)
+    {
+        if (smr == null || mesh == null || mesh.blendShapeCount <= 0)
+            return null;
+
+        int count = mesh.blendShapeCount;
+        var weights = new float[count];
+        for (int i = 0; i < count; i++)
+            weights[i] = smr.GetBlendShapeWeight(i);
+        return weights;
+    }
+
+    private static void RestoreBlendShapeWeightsByIndex(SkinnedMeshRenderer smr, Mesh mesh, float[] weights)
+    {
+        if (smr == null || mesh == null || weights == null)
+            return;
+
+        int count = Mathf.Min(mesh.blendShapeCount, weights.Length);
+        for (int i = 0; i < count; i++)
+            smr.SetBlendShapeWeight(i, weights[i]);
+    }
+
+    private static void ApplyBlendShapeWeightsByName(SkinnedMeshRenderer smr, Mesh srcMesh, float[] srcWeights, Mesh dstMesh)
+    {
+        if (smr == null || srcMesh == null || dstMesh == null || srcWeights == null || dstMesh.blendShapeCount <= 0)
+            return;
+
+        var weightMap = new Dictionary<string, float>(srcWeights.Length, StringComparer.Ordinal);
+        int srcCount = Mathf.Min(srcMesh.blendShapeCount, srcWeights.Length);
+        for (int i = 0; i < srcCount; i++)
+        {
+            string name = srcMesh.GetBlendShapeName(i);
+            if (!string.IsNullOrEmpty(name) && !weightMap.ContainsKey(name))
+                weightMap[name] = srcWeights[i];
+        }
+
+        int dstCount = dstMesh.blendShapeCount;
+        for (int i = 0; i < dstCount; i++)
+        {
+            string name = dstMesh.GetBlendShapeName(i);
+            float w = (!string.IsNullOrEmpty(name) && weightMap.TryGetValue(name, out float saved)) ? saved : 0f;
+            smr.SetBlendShapeWeight(i, w);
+        }
+    }
+
+    private void SubscribeSceneGuiForPreview()
+    {
+        if (!_isSceneGuiSubscribed)
+        {
+            SceneView.duringSceneGui -= OnSceneGUI;
+            SceneView.duringSceneGui += OnSceneGUI;
+            _isSceneGuiSubscribed = true;
+        }
+    }
+
+    private void UnsubscribeSceneGuiForPreview()
+    {
+        if (_isSceneGuiSubscribed)
+        {
+            SceneView.duringSceneGui -= OnSceneGUI;
+            _isSceneGuiSubscribed = false;
+        }
+    }
+
+    private void OnSceneGUI(SceneView sceneView)
+    {
+        if (!_isPreviewActive || _previewSmr == null || !IsSceneObject(_previewSmr.gameObject))
+        {
+            StopPreview();
+            return;
+        }
+
+        Handles.BeginGUI();
+        try
+        {
+            const float barWidth = 390f;
+            const float barHeight = 32f;
+            float x = Mathf.Max(12f, (sceneView.position.width - barWidth) * 0.5f);
+            float y = 10f;
+            var rect = new Rect(x, y, barWidth, barHeight);
+
+            Color prevBg = GUI.backgroundColor;
+            GUI.backgroundColor = _previewShowOriginal
+                ? new Color(1f, 0.85f, 0.45f, 0.95f)
+                : new Color(0.55f, 0.95f, 0.65f, 0.95f);
+
+            GUILayout.BeginArea(rect, EditorStyles.helpBox);
+            GUI.backgroundColor = prevBg;
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                string modeLabel = _previewShowOriginal ? "変更前" : "補正後";
+                GUILayout.Label($"👁 Mesh Updater プレビュー中 ({modeLabel}): {_previewSmr.name}", EditorStyles.miniBoldLabel);
+                GUILayout.FlexibleSpace();
+                if (GUILayout.Button(_previewShowOriginal ? "補正後" : "変更前", EditorStyles.miniButton, GUILayout.Width(52f)))
+                {
+                    _previewShowOriginal = !_previewShowOriginal;
+                    ApplyPreviewVisibilityState();
+                    Repaint();
+                }
+                if (GUILayout.Button("終了", EditorStyles.miniButton, GUILayout.Width(40f)))
+                {
+                    StopPreview();
+                    SetStatus("プレビューを終了し、元のメッシュ表示に戻しました。", MessageType.Info);
+                }
+            }
+            GUILayout.EndArea();
+        }
+        finally
+        {
+            Handles.EndGUI();
+        }
+    }
+
     private void StartOrUpdatePreview()
     {
         Mesh srcMesh = GetSelectedSourceMesh();
-        if (_targetSmr == null || !IsSceneObject(_targetSmr.gameObject) || srcMesh == null)
+        if (_targetSmr == null || !IsSceneObject(_targetSmr.gameObject) || srcMesh == null || srcMesh.vertexCount <= 0)
             return;
 
         if (!_isPreviewActive || _previewSmr != _targetSmr)
@@ -2579,13 +3156,31 @@ public class SkinnedMeshUpdater : EditorWindow
             _previewSmr = _targetSmr;
             _originalSmrMeshBeforePreview = _targetSmr.sharedMesh;
             _originalSmrLocalBoundsBeforePreview = _targetSmr.localBounds;
+            _originalBlendShapeWeightsBeforePreview = CaptureBlendShapeWeights(_targetSmr, _originalSmrMeshBeforePreview);
             _isPreviewActive = true;
+            SubscribeSceneGuiForPreview();
         }
 
-        Mesh built = BuildAlignedMesh(srcMesh, $"{srcMesh.name} (Updater Preview)", out _lastBoneSummary);
-        _hasBoneSummary = true;
-        if (built == null)
+        Mesh built = null;
+        try
+        {
+            built = BuildAlignedMesh(srcMesh, $"{srcMesh.name} (Updater Preview)", out _lastBoneSummary);
+            _hasBoneSummary = true;
+        }
+        catch (Exception ex)
+        {
+            Debug.LogException(ex);
+            StopPreview();
+            SetStatus($"プレビューメッシュの生成中にエラーが発生しました: {ex.Message}", MessageType.Error);
             return;
+        }
+
+        if (built == null)
+        {
+            StopPreview();
+            SetStatus("プレビューメッシュの生成に失敗しました。", MessageType.Warning);
+            return;
+        }
 
         built.hideFlags = HideFlags.HideAndDontSave;
 
@@ -2606,21 +3201,35 @@ public class SkinnedMeshUpdater : EditorWindow
         {
             _previewSmr.sharedMesh = _originalSmrMeshBeforePreview;
             _previewSmr.localBounds = _originalSmrLocalBoundsBeforePreview;
+            RestoreBlendShapeWeightsByIndex(_previewSmr, _originalSmrMeshBeforePreview, _originalBlendShapeWeightsBeforePreview);
         }
         else if (_previewTempMesh != null)
         {
             _previewSmr.sharedMesh = _previewTempMesh;
             _previewSmr.localBounds = _previewTempMesh.bounds;
+            ApplyBlendShapeWeightsByName(_previewSmr, _originalSmrMeshBeforePreview, _originalBlendShapeWeightsBeforePreview, _previewTempMesh);
         }
         SceneView.RepaintAll();
     }
 
     public void StopPreview()
     {
-        if (_isPreviewActive && _previewSmr != null)
+        StopPreview(restoreOriginalMesh: true);
+    }
+
+    private void StopPreview(bool restoreOriginalMesh)
+    {
+        UnsubscribeSceneGuiForPreview();
+
+        if (restoreOriginalMesh && _isPreviewActive && _previewSmr != null)
         {
-            _previewSmr.sharedMesh = _originalSmrMeshBeforePreview;
-            _previewSmr.localBounds = _originalSmrLocalBoundsBeforePreview;
+            // プレビュー中に外部操作で別のメッシュへ差し替えられていない場合のみ復元する
+            if (_previewSmr.sharedMesh == _previewTempMesh || _previewSmr.sharedMesh == _originalSmrMeshBeforePreview)
+            {
+                _previewSmr.sharedMesh = _originalSmrMeshBeforePreview;
+                _previewSmr.localBounds = _originalSmrLocalBoundsBeforePreview;
+                RestoreBlendShapeWeightsByIndex(_previewSmr, _originalSmrMeshBeforePreview, _originalBlendShapeWeightsBeforePreview);
+            }
         }
 
         if (_previewTempMesh != null)
@@ -2633,6 +3242,7 @@ public class SkinnedMeshUpdater : EditorWindow
         _previewShowOriginal = false;
         _previewSmr = null;
         _originalSmrMeshBeforePreview = null;
+        _originalBlendShapeWeightsBeforePreview = null;
         SceneView.RepaintAll();
     }
 
@@ -2646,6 +3256,12 @@ public class SkinnedMeshUpdater : EditorWindow
         if (_targetSmr == null || !IsSceneObject(_targetSmr.gameObject) || srcMesh == null)
         {
             SetStatus("対象の SkinnedMeshRenderer と新しい Mesh/FBX を指定してください。", MessageType.Warning);
+            return;
+        }
+
+        if (srcMesh.vertexCount <= 0)
+        {
+            SetStatus("選択中のメッシュは頂点数が 0 のため保存できません。", MessageType.Error);
             return;
         }
 
@@ -2664,14 +3280,27 @@ public class SkinnedMeshUpdater : EditorWindow
 
     private void ExecuteSaveAsNewMesh(Mesh srcMesh)
     {
+        Mesh newMesh = null;
+        bool assetCreated = false;
         try
         {
             string srcAssetPath = AssetDatabase.GetAssetPath(srcMesh);
             string folder = string.IsNullOrEmpty(_meshSaveFolder)
                 ? DetermineDefaultMeshSaveFolder(srcAssetPath)
-                : _meshSaveFolder.Trim().TrimEnd('/', '\\');
+                : _meshSaveFolder.Trim().Replace('\\', '/').TrimEnd('/');
+
+            if (!IsValidAssetSaveFolderPath(folder))
+            {
+                SetStatus($"保存先フォルダが無効です（Assets 配下を指定してください）: {folder}", MessageType.Error);
+                return;
+            }
 
             EnsureAssetFolderExists(folder);
+            if (!AssetDatabase.IsValidFolder(folder))
+            {
+                SetStatus($"保存先フォルダを作成できませんでした: {folder}", MessageType.Error);
+                return;
+            }
 
             string baseName = SanitizeFileName(StripUpdatedSuffix(srcMesh.name));
             if (string.IsNullOrEmpty(baseName)) baseName = "UpdatedMesh";
@@ -2679,7 +3308,7 @@ public class SkinnedMeshUpdater : EditorWindow
             string savePath = GenerateUniqueMeshAssetPath(folder, baseName);
             string meshAssetName = Path.GetFileNameWithoutExtension(savePath);
 
-            Mesh newMesh = BuildAlignedMesh(srcMesh, meshAssetName, out _lastBoneSummary);
+            newMesh = BuildAlignedMesh(srcMesh, meshAssetName, out _lastBoneSummary);
             _hasBoneSummary = true;
             if (newMesh == null)
             {
@@ -2688,23 +3317,33 @@ public class SkinnedMeshUpdater : EditorWindow
             }
 
             AssetDatabase.CreateAsset(newMesh, savePath);
+            assetCreated = true;
             AssetDatabase.SaveAssets();
 
             if (_assignToSmrAfterSave && _targetSmr != null)
             {
+                Mesh prevMesh = _targetSmr.sharedMesh;
+                float[] prevWeights = CaptureBlendShapeWeights(_targetSmr, prevMesh);
+
                 Undo.RecordObject(_targetSmr, "Update SkinnedMeshRenderer Mesh");
                 _targetSmr.sharedMesh = newMesh;
                 _targetSmr.localBounds = newMesh.bounds;
+                if (prevMesh != null && prevWeights != null)
+                    ApplyBlendShapeWeightsByName(_targetSmr, prevMesh, prevWeights, newMesh);
                 PrefabUtility.RecordPrefabInstancePropertyModifications(_targetSmr);
                 EditorUtility.SetDirty(_targetSmr);
             }
 
             EditorGUIUtility.PingObject(newMesh);
-            SetStatus($"新しいメッシュを作成して適用しました: {savePath}", MessageType.Info);
+            SetStatus(_assignToSmrAfterSave
+                ? $"新しいメッシュを作成して適用しました: {savePath}"
+                : $"新しいメッシュを作成しました: {savePath}", MessageType.Info);
             SceneView.RepaintAll();
         }
         catch (Exception ex)
         {
+            if (!assetCreated && newMesh != null)
+                DestroyImmediate(newMesh);
             Debug.LogException(ex);
             SetStatus($"メッシュ保存中にエラーが発生しました: {ex.Message}", MessageType.Error);
         }
@@ -2726,10 +3365,41 @@ public class SkinnedMeshUpdater : EditorWindow
             return;
         }
 
+        if (IsFileReadOnly(fullFbxPath))
+        {
+            SetStatus($"対象のFBXファイルが読み取り専用のため上書きできません: {fbxAssetPath}", MessageType.Error);
+            return;
+        }
+
+        string fullMetaPath = fullFbxPath + ".meta";
+        string targetMeshName = srcMesh.name;
+        string siblingInfo = _availableSourceMeshes.Count > 1
+            ? $"\n同一FBX内のメッシュ数: {_availableSourceMeshes.Count} 個（他メッシュも保持）"
+            : "";
+
+        bool confirmed = EditorUtility.DisplayDialog(
+            "FBX 上書き保存の確認",
+            $"以下の FBX ファイルを直接上書きします。よろしいですか？\n\n" +
+            $"対象FBX: {fbxAssetPath}\n" +
+            $"更新メッシュ: {targetMeshName}{siblingInfo}\n\n" +
+            "※ .fbx.meta（GUID）は維持されます。\n" +
+            "※ 上書き前の元ファイルは Temp フォルダへ自動バックアップされ、エラー時は自動復元されます。",
+            "上書き実行",
+            "キャンセル");
+        if (!confirmed)
+        {
+            SetStatus("FBX上書き保存をキャンセルしました。", MessageType.Info);
+            return;
+        }
+
+        string backupPath = "";
+        string backupMetaPath = "";
+        string tempWritePath = "";
+        bool fileOverwritten = false;
+        bool metaWasModified = false;
+
         try
         {
-            string targetMeshName = srcMesh.name;
-
             // 1. 補正後メッシュを構築
             Mesh alignedMesh = BuildAlignedMesh(srcMesh, targetMeshName, out _lastBoneSummary);
             _hasBoneSummary = true;
@@ -2739,64 +3409,112 @@ public class SkinnedMeshUpdater : EditorWindow
                 return;
             }
 
+            ModelImporter importer = null;
+            bool importerDirty = false;
             try
             {
-                // 2. 上書き前バックアップを Temp に保存（Assets外なのでUnityに重複インポートされない）
-                Directory.CreateDirectory(TEMP_BACKUP_DIR);
-                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                string backupPath = Path.Combine(TEMP_BACKUP_DIR, $"{stamp}_{Path.GetFileName(fbxAssetPath)}");
-                File.Copy(fullFbxPath, backupPath, true);
-                _lastBackupTempPath = backupPath;
-                _lastOverwrittenFbxAssetPath = fbxAssetPath;
-
-                // 3. 同一FBX内に他の兄弟メッシュが存在する場合はそれらも収集して保持
+                // 2. 同一FBX内に他の兄弟メッシュが存在する場合はそれらも収集して保持
                 var payloads = CollectFbxPayloadsForOverwrite(fbxAssetPath, srcMesh, alignedMesh);
 
-                // 4. ModelImporter 設定確認（bakeAxisConversionによる二重回転防止・5本以上ウェイト対応・globalScale補正）
-                var importer = AssetImporter.GetAtPath(fbxAssetPath) as ModelImporter;
+                // 3. ModelImporter 設定確認（bakeAxisConversionによる二重回転防止・5本以上ウェイト対応・BlendShape維持・globalScale補正）
+                importer = AssetImporter.GetAtPath(fbxAssetPath) as ModelImporter;
                 float importerGlobalScale = 1f;
-                bool importerDirty = false;
                 if (importer != null)
                 {
                     importerGlobalScale = Mathf.Abs(importer.globalScale) > 1e-6f ? importer.globalScale : 1f;
-                    if (importer.bakeAxisConversion)
+                    bool needDisableBakeAxis = importer.bakeAxisConversion;
+                    int maxBpV = GetMaxBonesPerVertexInPayloads(payloads);
+                    bool needExpandSkinWeights = maxBpV > 4 &&
+                        (importer.skinWeights == ModelImporterSkinWeights.Standard ||
+                         (importer.skinWeights == ModelImporterSkinWeights.Custom && importer.maxBonesPerVertex < maxBpV));
+                    bool needEnableBlendShapes = HasAnyBlendShapesInPayloads(payloads) && !importer.importBlendShapes;
+
+                    if ((needDisableBakeAxis || needExpandSkinWeights || needEnableBlendShapes) && IsFileReadOnly(fullMetaPath))
+                    {
+                        SetStatus($"ModelImporter設定の更新が必要ですが .meta ファイルが読み取り専用です: {fbxAssetPath}.meta", MessageType.Error);
+                        return;
+                    }
+
+                    if (needDisableBakeAxis)
                     {
                         importer.bakeAxisConversion = false;
                         importerDirty = true;
                     }
-
-                    int maxBpV = GetMaxBonesPerVertexInPayloads(payloads);
-                    if (maxBpV > 4 && importer.skinWeights == ModelImporterSkinWeights.Standard)
+                    if (needExpandSkinWeights)
                     {
                         importer.skinWeights = ModelImporterSkinWeights.Custom;
                         importer.maxBonesPerVertex = Mathf.Clamp(maxBpV, 4, 32);
                         importerDirty = true;
                     }
-
-                    if (importerDirty)
-                        EditorUtility.SetDirty(importer);
+                    if (needEnableBlendShapes)
+                    {
+                        importer.importBlendShapes = true;
+                        importerDirty = true;
+                    }
                 }
 
-                // 5. 一時ファイルにBinary FBX 7400を書き出してからアトミックに置換
-                string tempWritePath = fullFbxPath + ".tmp_write";
+                // 4. 上書き前バックアップを Temp に保存（Assets外なのでUnityに重複インポートされない）
+                Directory.CreateDirectory(TEMP_BACKUP_DIR);
+                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+                string safeFileName = Path.GetFileName(fbxAssetPath);
+                backupPath = Path.Combine(TEMP_BACKUP_DIR, $"{stamp}_{safeFileName}");
+                File.Copy(fullFbxPath, backupPath, true);
+                if (!File.Exists(backupPath) || new FileInfo(backupPath).Length == 0)
+                    throw new IOException("バックアップファイルの作成に失敗したため上書きを中止しました。");
+
+                if (File.Exists(fullMetaPath))
+                {
+                    backupMetaPath = Path.Combine(TEMP_BACKUP_DIR, $"{stamp}_{safeFileName}.meta");
+                    File.Copy(fullMetaPath, backupMetaPath, true);
+                }
+
+                // 5. Temp ディレクトリ内にBinary FBX 7400を書き出してから置換（Assets内に一時ファイルを残さない）
+                tempWritePath = Path.Combine(TEMP_BACKUP_DIR, $"{stamp}_{safeFileName}.tmp_write");
                 BinaryFbx7400Writer.WriteFbxFile(tempWritePath, payloads, 1f / importerGlobalScale);
+                if (!File.Exists(tempWritePath) || new FileInfo(tempWritePath).Length == 0)
+                    throw new IOException("書き出されたFBXファイルが空でした。");
+
                 File.Copy(tempWritePath, fullFbxPath, true);
-                File.Delete(tempWritePath);
+                fileOverwritten = true;
             }
             finally
             {
                 DestroyImmediate(alignedMesh);
+                TryDeleteFileQuietly(tempWritePath);
             }
 
-            // 6. FBX 再インポートと SMR への再割り当て
-            AssetDatabase.ImportAsset(fbxAssetPath, ImportAssetOptions.ForceUpdate);
+            // 6. FBX 再インポート（ModelImporter設定変更がある場合は SaveAndReimport で確実に .meta へ反映）
+            if (importer != null && importerDirty)
+            {
+                metaWasModified = true;
+                importer.SaveAndReimport();
+            }
+            else
+            {
+                AssetDatabase.ImportAsset(fbxAssetPath, ImportAssetOptions.ForceUpdate);
+            }
 
             Mesh reimportedMesh = FindSubMeshAssetByName(fbxAssetPath, targetMeshName);
-            if (_assignToSmrAfterSave && _targetSmr != null && reimportedMesh != null)
+            if (reimportedMesh == null || reimportedMesh.vertexCount <= 0)
             {
+                throw new InvalidOperationException("再インポート後に有効なメッシュが見つかりませんでした。");
+            }
+
+            _lastBackupTempPath = backupPath;
+            _lastBackupMetaTempPath = backupMetaPath;
+            _lastOverwrittenFbxAssetPath = fbxAssetPath;
+            _lastOverwrittenMeshName = targetMeshName;
+
+            if (_assignToSmrAfterSave && _targetSmr != null)
+            {
+                Mesh prevMesh = _targetSmr.sharedMesh;
+                float[] prevWeights = CaptureBlendShapeWeights(_targetSmr, prevMesh);
+
                 Undo.RecordObject(_targetSmr, "Update SkinnedMeshRenderer FBX Mesh");
                 _targetSmr.sharedMesh = reimportedMesh;
                 _targetSmr.localBounds = reimportedMesh.bounds;
+                if (prevMesh != null && prevWeights != null)
+                    ApplyBlendShapeWeightsByName(_targetSmr, prevMesh, prevWeights, reimportedMesh);
                 PrefabUtility.RecordPrefabInstancePropertyModifications(_targetSmr);
                 EditorUtility.SetDirty(_targetSmr);
             }
@@ -2806,16 +3524,36 @@ public class SkinnedMeshUpdater : EditorWindow
             ResetTransformParams();
             UpdateBoneSummaryPreview();
 
-            if (reimportedMesh != null)
-                EditorGUIUtility.PingObject(reimportedMesh);
+            EditorGUIUtility.PingObject(reimportedMesh);
 
-            SetStatus($"FBX を上書き保存して再インポートしました: {fbxAssetPath}（パラメータは二重適用防止のためリセット済み）", MessageType.Info);
+            SetStatus(_assignToSmrAfterSave
+                ? $"FBX を上書き保存して適用しました: {fbxAssetPath}（パラメータは二重適用防止のためリセット済み）"
+                : $"FBX を上書き保存して再インポートしました: {fbxAssetPath}（パラメータは二重適用防止のためリセット済み）",
+                MessageType.Info);
             SceneView.RepaintAll();
         }
         catch (Exception ex)
         {
             Debug.LogException(ex);
-            SetStatus($"FBX上書き保存中にエラーが発生しました: {ex.Message}", MessageType.Error);
+            string rollbackNote = "";
+            if (fileOverwritten && !string.IsNullOrEmpty(backupPath) && File.Exists(backupPath))
+            {
+                try
+                {
+                    File.Copy(backupPath, fullFbxPath, true);
+                    if (metaWasModified && !string.IsNullOrEmpty(backupMetaPath) && File.Exists(backupMetaPath) && !IsFileReadOnly(fullMetaPath))
+                        File.Copy(backupMetaPath, fullMetaPath, true);
+                    AssetDatabase.ImportAsset(fbxAssetPath, ImportAssetOptions.ForceUpdate);
+                    RefreshAvailableSourceMeshes(autoSelectBestMatch: false);
+                    rollbackNote = "（元のFBXをバックアップから自動復元しました）";
+                }
+                catch (Exception rbEx)
+                {
+                    Debug.LogException(rbEx);
+                    rollbackNote = $"（自動復元にも失敗しました。バックアップ: {backupPath}）";
+                }
+            }
+            SetStatus($"FBX上書き保存中にエラーが発生しました: {ex.Message}{rollbackNote}", MessageType.Error);
         }
     }
 
@@ -2840,6 +3578,7 @@ public class SkinnedMeshUpdater : EditorWindow
             ? _targetSmr.bones
             : null;
         Transform targetRootBone = _targetSmr != null ? _targetSmr.rootBone : null;
+        Transform targetSmrTransform = _targetSmr != null ? _targetSmr.transform : null;
 
         bool replacedAdded = false;
 
@@ -2858,6 +3597,7 @@ public class SkinnedMeshUpdater : EditorWindow
                             MeshData = alignedReplacementMesh,
                             Bones = targetBones ?? smr.bones,
                             RootBone = targetRootBone != null ? targetRootBone : smr.rootBone,
+                            ReferenceSmrTransform = targetBones != null ? targetSmrTransform : smr.transform,
                             MaterialNames = ResolveTargetMatNames(alignedReplacementMesh.subMeshCount)
                         });
                         replacedAdded = true;
@@ -2871,6 +3611,7 @@ public class SkinnedMeshUpdater : EditorWindow
                         MeshData = smr.sharedMesh,
                         Bones = smr.bones,
                         RootBone = smr.rootBone,
+                        ReferenceSmrTransform = smr.transform,
                         MaterialNames = ExtractMaterialNames(smr.sharedMaterials, smr.sharedMesh.subMeshCount)
                     });
                 }
@@ -2889,6 +3630,7 @@ public class SkinnedMeshUpdater : EditorWindow
                             MeshData = alignedReplacementMesh,
                             Bones = targetBones,
                             RootBone = targetRootBone,
+                            ReferenceSmrTransform = targetSmrTransform,
                             MaterialNames = ResolveTargetMatNames(alignedReplacementMesh.subMeshCount)
                         });
                         replacedAdded = true;
@@ -2903,6 +3645,7 @@ public class SkinnedMeshUpdater : EditorWindow
                         MeshData = mf.sharedMesh,
                         Bones = null,
                         RootBone = null,
+                        ReferenceSmrTransform = mf.transform,
                         MaterialNames = ExtractMaterialNames(mr != null ? mr.sharedMaterials : null, mf.sharedMesh.subMeshCount)
                     });
                 }
@@ -2917,6 +3660,7 @@ public class SkinnedMeshUpdater : EditorWindow
                 MeshData = alignedReplacementMesh,
                 Bones = targetBones,
                 RootBone = targetRootBone,
+                ReferenceSmrTransform = targetSmrTransform,
                 MaterialNames = ResolveTargetMatNames(alignedReplacementMesh.subMeshCount)
             });
         }
@@ -2950,6 +3694,16 @@ public class SkinnedMeshUpdater : EditorWindow
         return maxB;
     }
 
+    private static bool HasAnyBlendShapesInPayloads(List<FbxMeshPayload> payloads)
+    {
+        foreach (var p in payloads)
+        {
+            if (p.MeshData != null && p.MeshData.blendShapeCount > 0)
+                return true;
+        }
+        return false;
+    }
+
     private static Mesh FindSubMeshAssetByName(string fbxAssetPath, string meshName)
     {
         var all = AssetDatabase.LoadAllAssetsAtPath(fbxAssetPath).OfType<Mesh>().ToList();
@@ -2976,18 +3730,38 @@ public class SkinnedMeshUpdater : EditorWindow
         try
         {
             string fullDst = Path.GetFullPath(_lastOverwrittenFbxAssetPath);
+            if (IsFileReadOnly(fullDst))
+            {
+                SetStatus($"復元先のFBXファイルが読み取り専用のため復元できません: {_lastOverwrittenFbxAssetPath}", MessageType.Error);
+                return;
+            }
+
             File.Copy(_lastBackupTempPath, fullDst, true);
+
+            string fullMetaDst = fullDst + ".meta";
+            if (!string.IsNullOrEmpty(_lastBackupMetaTempPath) && File.Exists(_lastBackupMetaTempPath) && !IsFileReadOnly(fullMetaDst))
+            {
+                File.Copy(_lastBackupMetaTempPath, fullMetaDst, true);
+            }
+
             AssetDatabase.ImportAsset(_lastOverwrittenFbxAssetPath, ImportAssetOptions.ForceUpdate);
 
             RefreshAvailableSourceMeshes(autoSelectBestMatch: false);
-            Mesh restored = GetSelectedSourceMesh();
-            if (_targetSmr != null && restored != null)
+            Mesh restored = !string.IsNullOrEmpty(_lastOverwrittenMeshName)
+                ? FindSubMeshAssetByName(_lastOverwrittenFbxAssetPath, _lastOverwrittenMeshName)
+                : GetSelectedSourceMesh();
+
+            if (_targetSmr != null && IsSceneObject(_targetSmr.gameObject) && restored != null)
             {
-                Undo.RecordObject(_targetSmr, "Restore FBX Backup");
-                _targetSmr.sharedMesh = restored;
-                _targetSmr.localBounds = restored.bounds;
-                PrefabUtility.RecordPrefabInstancePropertyModifications(_targetSmr);
-                EditorUtility.SetDirty(_targetSmr);
+                string currentSmrMeshPath = _targetSmr.sharedMesh != null ? AssetDatabase.GetAssetPath(_targetSmr.sharedMesh) : "";
+                if (_targetSmr.sharedMesh == null || string.Equals(currentSmrMeshPath, _lastOverwrittenFbxAssetPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    Undo.RecordObject(_targetSmr, "Restore FBX Backup");
+                    _targetSmr.sharedMesh = restored;
+                    _targetSmr.localBounds = restored.bounds;
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(_targetSmr);
+                    EditorUtility.SetDirty(_targetSmr);
+                }
             }
 
             UpdateBoneSummaryPreview();
@@ -3004,6 +3778,55 @@ public class SkinnedMeshUpdater : EditorWindow
     // ─────────────────────────────────────────────────────────
     //  パス・ユーティリティ
     // ─────────────────────────────────────────────────────────
+
+    private static bool IsFileReadOnly(string fullPath)
+    {
+        if (string.IsNullOrEmpty(fullPath) || !File.Exists(fullPath))
+            return false;
+        try
+        {
+            return (File.GetAttributes(fullPath) & FileAttributes.ReadOnly) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeleteFileQuietly(string fullPath)
+    {
+        if (string.IsNullOrEmpty(fullPath)) return;
+        try
+        {
+            if (File.Exists(fullPath))
+                File.Delete(fullPath);
+        }
+        catch
+        {
+            // 一時ファイルの削除失敗は致命的ではないため無視
+        }
+    }
+
+    private static bool IsValidAssetSaveFolderPath(string folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath)) return false;
+        string norm = folderPath.Trim().Replace('\\', '/').TrimEnd('/');
+        if (!string.Equals(norm, "Assets", StringComparison.Ordinal) &&
+            !norm.StartsWith("Assets/", StringComparison.Ordinal))
+            return false;
+
+        string[] parts = norm.Split('/');
+        char[] invalidChars = Path.GetInvalidFileNameChars();
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string seg = parts[i];
+            if (string.IsNullOrWhiteSpace(seg) || seg == "." || seg == "..")
+                return false;
+            if (seg.IndexOfAny(invalidChars) >= 0)
+                return false;
+        }
+        return true;
+    }
 
     private static bool IsEditableFbxAssetPath(string assetPath)
     {
@@ -3067,13 +3890,21 @@ public class SkinnedMeshUpdater : EditorWindow
 
     private static string ToAssetsRelativePath(string fullPath)
     {
-        string normFull = Path.GetFullPath(fullPath).Replace('\\', '/').TrimEnd('/');
-        string normAssets = Path.GetFullPath(Application.dataPath).Replace('\\', '/').TrimEnd('/');
-        if (string.Equals(normFull, normAssets, StringComparison.OrdinalIgnoreCase))
-            return "Assets";
-        if (normFull.StartsWith(normAssets + "/", StringComparison.OrdinalIgnoreCase))
-            return "Assets/" + normFull.Substring(normAssets.Length + 1);
-        return null;
+        if (string.IsNullOrWhiteSpace(fullPath)) return null;
+        try
+        {
+            string normFull = Path.GetFullPath(fullPath).Replace('\\', '/').TrimEnd('/');
+            string normAssets = Path.GetFullPath(Application.dataPath).Replace('\\', '/').TrimEnd('/');
+            if (string.Equals(normFull, normAssets, StringComparison.OrdinalIgnoreCase))
+                return "Assets";
+            if (normFull.StartsWith(normAssets + "/", StringComparison.OrdinalIgnoreCase))
+                return "Assets/" + normFull.Substring(normAssets.Length + 1);
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private void SetStatus(string msg, MessageType type)
@@ -3182,7 +4013,7 @@ public class SkinnedMeshUpdater : EditorWindow
             var boneEntries = new List<BoneExportEntry>();
             var transformToEntryIdx = new Dictionary<Transform, int>();
 
-            int EnsureBoneHierarchyEntry(Transform t, Matrix4x4? knownBindpose)
+            int EnsureBoneHierarchyEntry(Transform t, Matrix4x4? knownBindpose, Transform refSmrTransform, HashSet<Transform> stopAncestors)
             {
                 if (t == null) return -1;
                 if (transformToEntryIdx.TryGetValue(t, out int existingIdx))
@@ -3192,12 +4023,28 @@ public class SkinnedMeshUpdater : EditorWindow
                     return existingIdx;
                 }
 
-                // ルート（SceneルートやSMR親）までの親ボーンも必要に応じて登録
+                // アバター共通ルート（SMRの祖先）やSceneルートを超えない範囲で親ボーンも登録
                 int parentIdx = -1;
-                if (t.parent != null && !HasSkinnedMeshRendererOnSelf(t.parent))
+                if (t.parent != null && !HasSkinnedMeshRendererOnSelf(t.parent) &&
+                    (stopAncestors == null || !stopAncestors.Contains(t.parent)))
                 {
-                    // 親のワールド相対行列を推定して先に登録
-                    parentIdx = EnsureBoneHierarchyEntry(t.parent, null);
+                    parentIdx = EnsureBoneHierarchyEntry(t.parent, null, refSmrTransform, stopAncestors);
+                }
+
+                Matrix4x4 restMatrix;
+                if (knownBindpose.HasValue && IsValidBindposeMatrix(knownBindpose.Value))
+                {
+                    restMatrix = knownBindpose.Value.inverse;
+                }
+                else if (refSmrTransform != null && IsValidBindposeMatrix(refSmrTransform.worldToLocalMatrix))
+                {
+                    Matrix4x4 candidate = refSmrTransform.worldToLocalMatrix * t.localToWorldMatrix;
+                    restMatrix = IsValidBindposeMatrix(candidate) ? candidate : Matrix4x4.identity;
+                }
+                else
+                {
+                    Matrix4x4 local = Matrix4x4.TRS(t.localPosition, t.localRotation, t.localScale);
+                    restMatrix = IsValidBindposeMatrix(local) ? local : Matrix4x4.identity;
                 }
 
                 var entry = new BoneExportEntry
@@ -3206,9 +4053,7 @@ public class SkinnedMeshUpdater : EditorWindow
                     NodeAttrId = NextId(),
                     Name = t.name,
                     ParentEntryIndex = parentIdx,
-                    UnityWorldFromBoneRest = (knownBindpose.HasValue && IsValidBindposeMatrix(knownBindpose.Value))
-                        ? knownBindpose.Value.inverse
-                        : Matrix4x4.TRS(t.localPosition, t.localRotation, t.localScale)
+                    UnityWorldFromBoneRest = restMatrix
                 };
 
                 int idx = boneEntries.Count;
@@ -3221,13 +4066,27 @@ public class SkinnedMeshUpdater : EditorWindow
             foreach (var payload in payloads)
             {
                 if (payload.Bones == null || payload.MeshData == null) continue;
+                var payloadBoneSet = new HashSet<Transform>();
+                for (int i = 0; i < payload.Bones.Length; i++)
+                    if (payload.Bones[i] != null) payloadBoneSet.Add(payload.Bones[i]);
+
+                // SMR自体の祖先（AvatarRootやSceneフォルダ等）はボーン階層に含めない（自身がボーン配列に含まれる場合を除く）
+                var stopAncestors = new HashSet<Transform>();
+                Transform curAnc = payload.ReferenceSmrTransform;
+                while (curAnc != null)
+                {
+                    if (!payloadBoneSet.Contains(curAnc))
+                        stopAncestors.Add(curAnc);
+                    curAnc = curAnc.parent;
+                }
+
                 Matrix4x4[] bps = payload.MeshData.bindposes;
                 for (int i = 0; i < payload.Bones.Length; i++)
                 {
                     Transform bt = payload.Bones[i];
                     if (bt == null) continue;
                     Matrix4x4? bp = (bps != null && i < bps.Length) ? bps[i] : (Matrix4x4?)null;
-                    EnsureBoneHierarchyEntry(bt, bp);
+                    EnsureBoneHierarchyEntry(bt, bp, payload.ReferenceSmrTransform, stopAncestors);
                 }
             }
 
@@ -3240,9 +4099,11 @@ public class SkinnedMeshUpdater : EditorWindow
                 na.Child("TypeFlags").AddS("Skeleton");
                 nodeAttrCount++;
 
-                Matrix4x4 localUnity = be.ParentEntryIndex >= 0
-                    ? (boneEntries[be.ParentEntryIndex].UnityWorldFromBoneRest.inverse * be.UnityWorldFromBoneRest)
-                    : be.UnityWorldFromBoneRest;
+                Matrix4x4 localUnity;
+                if (be.ParentEntryIndex >= 0 && IsValidBindposeMatrix(boneEntries[be.ParentEntryIndex].UnityWorldFromBoneRest))
+                    localUnity = boneEntries[be.ParentEntryIndex].UnityWorldFromBoneRest.inverse * be.UnityWorldFromBoneRest;
+                else
+                    localUnity = be.UnityWorldFromBoneRest;
 
                 localUnity.m03 *= positionCoordMultiplier;
                 localUnity.m13 *= positionCoordMultiplier;
@@ -3538,28 +4399,56 @@ public class SkinnedMeshUpdater : EditorWindow
             }
             geom.Child("Vertices").AddArrD(fbxVerts);
 
-            // サブメッシュ三角形収集（巻き順 i0, i2, i1 で右手系へ変換）
+            // サブメッシュポリゴン収集（Triangles/Quads対応、巻き順を右手系へ変換）
             var polyVertIndices = new List<int>();
             var rawPolyCornerVerts = new List<int>();
             var polyMatIndices = new List<int>();
-            int subCount = Mathf.Max(1, mesh.subMeshCount);
 
             for (int s = 0; s < mesh.subMeshCount; s++)
             {
-                int[] tris = mesh.GetTriangles(s, true);
-                for (int t = 0; t + 2 < tris.Length; t += 3)
+                MeshTopology topo = mesh.GetTopology(s);
+                if (topo == MeshTopology.Triangles)
                 {
-                    int i0 = tris[t];
-                    int i1 = tris[t + 1];
-                    int i2 = tris[t + 2];
-                    rawPolyCornerVerts.Add(i0);
-                    rawPolyCornerVerts.Add(i2);
-                    rawPolyCornerVerts.Add(i1);
+                    int[] tris = mesh.GetTriangles(s, true);
+                    for (int t = 0; t + 2 < tris.Length; t += 3)
+                    {
+                        int i0 = tris[t];
+                        int i1 = tris[t + 1];
+                        int i2 = tris[t + 2];
+                        rawPolyCornerVerts.Add(i0);
+                        rawPolyCornerVerts.Add(i2);
+                        rawPolyCornerVerts.Add(i1);
 
-                    polyVertIndices.Add(i0);
-                    polyVertIndices.Add(i2);
-                    polyVertIndices.Add(~i1);
-                    polyMatIndices.Add(s);
+                        polyVertIndices.Add(i0);
+                        polyVertIndices.Add(i2);
+                        polyVertIndices.Add(~i1);
+                        polyMatIndices.Add(s);
+                    }
+                }
+                else if (topo == MeshTopology.Quads)
+                {
+                    int[] quads = mesh.GetIndices(s, true);
+                    for (int q = 0; q + 3 < quads.Length; q += 4)
+                    {
+                        int i0 = quads[q];
+                        int i1 = quads[q + 1];
+                        int i2 = quads[q + 2];
+                        int i3 = quads[q + 3];
+                        rawPolyCornerVerts.Add(i0);
+                        rawPolyCornerVerts.Add(i3);
+                        rawPolyCornerVerts.Add(i2);
+                        rawPolyCornerVerts.Add(i1);
+
+                        polyVertIndices.Add(i0);
+                        polyVertIndices.Add(i3);
+                        polyVertIndices.Add(i2);
+                        polyVertIndices.Add(~i1);
+                        polyMatIndices.Add(s);
+                    }
+                }
+                else
+                {
+                    Debug.LogWarning($"[SkinnedMeshUpdater] FBX書き出し非対応トポロジ ({topo}) の SubMesh {s} ({meshName}) をスキップしました。");
                 }
             }
 

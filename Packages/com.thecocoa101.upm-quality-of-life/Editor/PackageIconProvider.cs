@@ -29,11 +29,25 @@ namespace PackageManagerQOL
         private const int MaxHeroDimension = 640;
         private const int MaxHeroCacheCount = 16;
         private const int MaxConcurrentDownloads = 4;
+        private const int MaxDownloadBytes = 10 * 1024 * 1024;
 
-        private static readonly HttpClient s_HttpClient = new HttpClient
+        private static readonly HttpClient s_HttpClient = CreateHttpClient();
+
+        private static HttpClient CreateHttpClient()
         {
-            Timeout = TimeSpan.FromSeconds(15)
-        };
+            var client = new HttpClient
+            {
+                Timeout = TimeSpan.FromSeconds(15)
+            };
+            try
+            {
+                client.DefaultRequestHeaders.UserAgent.ParseAdd("UnityEditor-PackageManagerQOL/1.0");
+            }
+            catch
+            {
+            }
+            return client;
+        }
 
         private static readonly MethodInfo s_LoadIconMethod = typeof(EditorGUIUtility).GetMethod(
             "LoadIcon",
@@ -71,6 +85,8 @@ namespace PackageManagerQOL
         private static readonly HashSet<string> s_InFlightKeys = new HashSet<string>(StringComparer.Ordinal);
         private static readonly HashSet<string> s_FailedDownloadKeys = new HashSet<string>(StringComparer.Ordinal);
         private static int s_ActiveDownloads;
+        private static int s_CacheGeneration;
+        private static CancellationTokenSource s_DownloadCts = new CancellationTokenSource();
 
         private static readonly ConcurrentQueue<Action> s_MainThreadQueue = new ConcurrentQueue<Action>();
         private static int s_PendingHttpCount;
@@ -110,8 +126,47 @@ namespace PackageManagerQOL
 
         static PackageIconProvider()
         {
-            AssemblyReloadEvents.beforeAssemblyReload += DisposeOwnedTextures;
-            EditorApplication.quitting += DisposeOwnedTextures;
+            AssemblyReloadEvents.beforeAssemblyReload += OnShutdown;
+            EditorApplication.quitting += OnShutdown;
+        }
+
+        private static CancellationToken GetActiveCancellationToken()
+        {
+            if (s_DownloadCts == null || s_DownloadCts.IsCancellationRequested)
+            {
+                s_DownloadCts = new CancellationTokenSource();
+            }
+            return s_DownloadCts.Token;
+        }
+
+        public static void GetCacheStats(out int memoryIconCount, out int heroCount, out int diskFileCount, out long diskBytes)
+        {
+            memoryIconCount = s_Cache.Count;
+            heroCount = s_HeroCache.Count;
+            diskFileCount = 0;
+            diskBytes = 0;
+
+            try
+            {
+                string dir = DiskCacheDir;
+                if (Directory.Exists(dir))
+                {
+                    foreach (string file in Directory.EnumerateFiles(dir, "*.png", SearchOption.TopDirectoryOnly))
+                    {
+                        diskFileCount++;
+                        try
+                        {
+                            diskBytes += new FileInfo(file).Length;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         private static string DiskCacheDir
@@ -280,6 +335,9 @@ namespace PackageManagerQOL
         {
             if (!s_InFlightKeys.Add(heroKey)) return;
 
+            int generation = Volatile.Read(ref s_CacheGeneration);
+            CancellationToken ct = GetActiveCancellationToken();
+
             string uniqueId = details.UniqueId;
             string primaryNorm = details.HeroNormalizedImageUrl;
             string primaryRaw = details.HeroRawImageUrl;
@@ -291,44 +349,62 @@ namespace PackageManagerQOL
 
             Task.Run(async () =>
             {
-                byte[] bytes = await TryDownloadBytesAsync(primaryNorm, primaryRaw, fallbackNorm, fallbackRaw).ConfigureAwait(false);
-                EnqueueMainThread(() =>
+                byte[] bytes = null;
+                try
                 {
-                    Interlocked.Decrement(ref s_PendingHttpCount);
-                    s_InFlightKeys.Remove(heroKey);
-
-                    Texture2D rawTex = DecodeTextureBytes(bytes);
-                    bool succeeded = false;
-                    if (rawTex != null)
+                    bytes = await TryDownloadBytesAsync(ct, primaryNorm, primaryRaw, fallbackNorm, fallbackRaw).ConfigureAwait(false);
+                }
+                catch
+                {
+                    bytes = null;
+                }
+                finally
+                {
+                    if (generation == Volatile.Read(ref s_CacheGeneration) && !ct.IsCancellationRequested)
                     {
-                        Texture2D hero = CreateOptimizedThumbnail(rawTex, MaxHeroDimension, encodePng: true, out byte[] pngBytes);
-                        UnityEngine.Object.DestroyImmediate(rawTex);
-                        if (hero != null)
+                        byte[] capturedBytes = bytes;
+                        EnqueueMainThread(() =>
                         {
-                            SaveBytesToDiskSilent(GetDiskCachePath(heroKey), pngBytes);
-                            PutInHeroCache(heroKey, hero);
-                            succeeded = true;
-                        }
-                    }
+                            if (generation != Volatile.Read(ref s_CacheGeneration)) return;
+                            s_InFlightKeys.Remove(heroKey);
 
-                    if (!succeeded)
-                    {
-                        s_FailedDownloadKeys.Add(heroKey);
-                    }
+                            Texture2D rawTex = DecodeTextureBytes(capturedBytes);
+                            bool succeeded = false;
+                            if (rawTex != null)
+                            {
+                                Texture2D hero = CreateOptimizedThumbnail(rawTex, MaxHeroDimension, encodePng: true, out byte[] pngBytes);
+                                UnityEngine.Object.DestroyImmediate(rawTex);
+                                if (hero != null)
+                                {
+                                    SaveBytesToDiskSilent(GetDiskCachePath(heroKey), pngBytes);
+                                    PutInHeroCache(heroKey, hero);
+                                    succeeded = true;
+                                }
+                            }
 
-                    if (!string.IsNullOrEmpty(uniqueId))
-                    {
-                        OverviewHeroReady?.Invoke(uniqueId);
+                            if (!succeeded)
+                            {
+                                s_FailedDownloadKeys.Add(heroKey);
+                            }
+
+                            if (!string.IsNullOrEmpty(uniqueId))
+                            {
+                                OverviewHeroReady?.Invoke(uniqueId);
+                            }
+                        });
                     }
-                });
+                    Interlocked.Decrement(ref s_PendingHttpCount);
+                }
             });
         }
 
-        private static async Task<byte[]> TryDownloadBytesAsync(params string[] candidateUrls)
+        private static async Task<byte[]> TryDownloadBytesAsync(CancellationToken ct, params string[] candidateUrls)
         {
             var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < candidateUrls.Length; i++)
             {
+                if (ct.IsCancellationRequested) return null;
+
                 string url = candidateUrls[i];
                 if (string.IsNullOrEmpty(url) || !tried.Add(url)) continue;
                 if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
@@ -339,8 +415,29 @@ namespace PackageManagerQOL
 
                 try
                 {
-                    byte[] data = await s_HttpClient.GetByteArrayAsync(url).ConfigureAwait(false);
-                    if (data != null && data.Length > 0) return data;
+                    using (var response = await s_HttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+                    {
+                        if (!response.IsSuccessStatusCode) continue;
+
+                        string mediaType = response.Content?.Headers?.ContentType?.MediaType;
+                        if (!string.IsNullOrEmpty(mediaType) && mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        long? contentLength = response.Content?.Headers?.ContentLength;
+                        if (contentLength.HasValue && contentLength.Value > MaxDownloadBytes)
+                        {
+                            continue;
+                        }
+
+                        if (response.Content == null) continue;
+                        byte[] data = await ReadBoundedBytesAsync(response.Content, MaxDownloadBytes, ct).ConfigureAwait(false);
+                        if (HasValidImageHeader(data))
+                        {
+                            return data;
+                        }
+                    }
                 }
                 catch
                 {
@@ -349,9 +446,44 @@ namespace PackageManagerQOL
             return null;
         }
 
+        private static async Task<byte[]> ReadBoundedBytesAsync(HttpContent content, int maxBytes, CancellationToken ct)
+        {
+            using (var stream = await content.ReadAsStreamAsync().ConfigureAwait(false))
+            using (var ms = new MemoryStream())
+            {
+                var buffer = new byte[16384];
+                int total = 0;
+                while (true)
+                {
+                    int read = await stream.ReadAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    total += read;
+                    if (total > maxBytes) return null;
+                    ms.Write(buffer, 0, read);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static bool HasValidImageHeader(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 8) return false;
+            // PNG: 89 50 4E 47 0D 0A 1A 0A
+            if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            {
+                return true;
+            }
+            // JPEG: FF D8 FF
+            if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+            {
+                return true;
+            }
+            return false;
+        }
+
         private static Texture2D DecodeTextureBytes(byte[] bytes)
         {
-            if (bytes == null || bytes.Length == 0) return null;
+            if (!HasValidImageHeader(bytes)) return null;
             Texture2D rawTex = null;
             try
             {
@@ -408,14 +540,8 @@ namespace PackageManagerQOL
 
         public static void ClearAllCaches(bool clearDiskCache)
         {
+            CancelAndResetDownloads(forShutdown: false);
             DisposeOwnedTextures();
-            s_Cache.Clear();
-            s_LruOrder.Clear();
-            s_HeroCache.Clear();
-            s_HeroLruOrder.Clear();
-            s_DownloadQueue.Clear();
-            s_InFlightKeys.Clear();
-            s_FailedDownloadKeys.Clear();
             s_NoLocalIconPackages.Clear();
             s_PackagePathLookup.Clear();
             s_PackagePathsScanned = false;
@@ -423,6 +549,7 @@ namespace PackageManagerQOL
 
             if (clearDiskCache)
             {
+                PackageManagerReflection.ClearPublisherCache();
                 try
                 {
                     if (Directory.Exists(DiskCacheDir))
@@ -436,16 +563,41 @@ namespace PackageManagerQOL
             }
         }
 
-        private static void DisposeOwnedTextures()
+        private static void OnShutdown()
         {
-            if (s_MainThreadPumpHooked)
+            AssemblyReloadEvents.beforeAssemblyReload -= OnShutdown;
+            EditorApplication.quitting -= OnShutdown;
+            CancelAndResetDownloads(forShutdown: true);
+            DisposeOwnedTextures();
+        }
+
+        private static void CancelAndResetDownloads(bool forShutdown)
+        {
+            Interlocked.Increment(ref s_CacheGeneration);
+
+            var oldCts = s_DownloadCts;
+            s_DownloadCts = forShutdown ? null : new CancellationTokenSource();
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+                try { oldCts.Dispose(); } catch { }
+            }
+
+            s_DownloadQueue.Clear();
+            s_InFlightKeys.Clear();
+            s_FailedDownloadKeys.Clear();
+            s_ActiveDownloads = 0;
+
+            while (s_MainThreadQueue.TryDequeue(out _)) { }
+            if (forShutdown && s_MainThreadPumpHooked)
             {
                 EditorApplication.update -= DrainMainThreadQueue;
                 s_MainThreadPumpHooked = false;
             }
-            while (s_MainThreadQueue.TryDequeue(out _)) { }
-            Volatile.Write(ref s_PendingHttpCount, 0);
+        }
 
+        private static void DisposeOwnedTextures()
+        {
             foreach (var kv in s_Cache)
             {
                 if (kv.Value.IsOwned && kv.Value.Texture != null)
@@ -586,7 +738,7 @@ namespace PackageManagerQOL
             EnforceMemoryBudget();
         }
 
-        private static void EnforceMemoryBudget()
+        public static void EnforceMemoryBudget()
         {
             int limit = PackageManagerQOLSettings.MaxMemoryCacheCount;
             while (s_Cache.Count > limit && s_LruOrder.Last != null)
@@ -637,56 +789,100 @@ namespace PackageManagerQOL
 
         private static void StartDownloadJob(DownloadJob job)
         {
+            int generation = Volatile.Read(ref s_CacheGeneration);
+
             // Asset Store の場合は Unity 標準の AssetStoreCache.DownloadImageAsync を優先利用してキャッシュを共有する
             if (job.ProductId > 0 && !string.IsNullOrEmpty(job.RawUrl))
             {
+                bool callbackHandled = false;
                 bool started = PackageManagerReflection.TryDownloadAssetStoreImage(
                     job.ProductId,
                     job.RawUrl,
                     (_, rawTex) =>
                     {
+                        if (callbackHandled)
+                        {
+                            if (rawTex != null) UnityEngine.Object.DestroyImmediate(rawTex);
+                            return;
+                        }
+                        callbackHandled = true;
+
+                        if (generation != Volatile.Read(ref s_CacheGeneration))
+                        {
+                            if (rawTex != null) UnityEngine.Object.DestroyImmediate(rawTex);
+                            return;
+                        }
+
                         if (rawTex != null)
                         {
-                            CompleteDownload(job, rawTex, destroyRawTexture: true);
+                            CompleteDownload(job, generation, rawTex, destroyRawTexture: true);
                         }
                         else
                         {
-                            StartHttpClientDownload(job);
+                            StartHttpClientDownload(job, generation);
                         }
                     });
                 if (started) return;
             }
 
-            StartHttpClientDownload(job);
+            StartHttpClientDownload(job, generation);
         }
 
-        private static void StartHttpClientDownload(DownloadJob job)
+        private static void StartHttpClientDownload(DownloadJob job, int generation)
         {
+            if (generation != Volatile.Read(ref s_CacheGeneration)) return;
+
             string primaryUrl = job.NormalizedUrl;
             string fallbackUrl = job.RawUrl;
+            CancellationToken ct = GetActiveCancellationToken();
 
             Interlocked.Increment(ref s_PendingHttpCount);
             EnsureMainThreadPumpHooked();
 
             Task.Run(async () =>
             {
-                byte[] bytes = await TryDownloadBytesAsync(primaryUrl, fallbackUrl).ConfigureAwait(false);
-                EnqueueMainThread(() =>
+                byte[] bytes = null;
+                try
                 {
+                    bytes = await TryDownloadBytesAsync(ct, primaryUrl, fallbackUrl).ConfigureAwait(false);
+                }
+                catch
+                {
+                    bytes = null;
+                }
+                finally
+                {
+                    if (generation == Volatile.Read(ref s_CacheGeneration) && !ct.IsCancellationRequested)
+                    {
+                        byte[] capturedBytes = bytes;
+                        EnqueueMainThread(() =>
+                        {
+                            CompleteDownloadFromBytes(job, generation, capturedBytes);
+                        });
+                    }
                     Interlocked.Decrement(ref s_PendingHttpCount);
-                    CompleteDownloadFromBytes(job, bytes);
-                });
+                }
             });
         }
 
-        private static void CompleteDownloadFromBytes(DownloadJob job, byte[] bytes)
+        private static void CompleteDownloadFromBytes(DownloadJob job, int generation, byte[] bytes)
         {
+            if (generation != Volatile.Read(ref s_CacheGeneration)) return;
             Texture2D rawTex = DecodeTextureBytes(bytes);
-            CompleteDownload(job, rawTex, destroyRawTexture: true);
+            CompleteDownload(job, generation, rawTex, destroyRawTexture: true);
         }
 
-        private static void CompleteDownload(DownloadJob job, Texture2D rawTex, bool destroyRawTexture)
+        private static void CompleteDownload(DownloadJob job, int generation, Texture2D rawTex, bool destroyRawTexture)
         {
+            if (generation != Volatile.Read(ref s_CacheGeneration))
+            {
+                if (destroyRawTexture && rawTex != null)
+                {
+                    UnityEngine.Object.DestroyImmediate(rawTex);
+                }
+                return;
+            }
+
             s_ActiveDownloads = Mathf.Max(0, s_ActiveDownloads - 1);
             s_InFlightKeys.Remove(job.CacheKey);
 
@@ -745,16 +941,20 @@ namespace PackageManagerQOL
 
             if (!string.IsNullOrEmpty(probeKey) && !s_NoLocalIconPackages.Contains(probeKey))
             {
+                bool enqueuedRemote = false;
                 string dir = ResolvePackageDirectory(pkg);
                 if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
                 {
-                    Texture2D localTex = TryLoadUpmLocalIcon(dir, pkg, primaryKey);
+                    Texture2D localTex = TryLoadUpmLocalIcon(dir, pkg, primaryKey, out enqueuedRemote);
                     if (localTex != null)
                     {
                         return localTex;
                     }
                 }
-                s_NoLocalIconPackages.Add(probeKey);
+                if (!enqueuedRemote)
+                {
+                    s_NoLocalIconPackages.Add(probeKey);
+                }
             }
 
             // ローカルアイコンファイルが無い場合は Unity 標準の Editor アイコンをサイレント検索
@@ -767,8 +967,11 @@ namespace PackageManagerQOL
 
             if (pkgName.StartsWith("com.unity.", StringComparison.OrdinalIgnoreCase))
             {
-                Texture2D unityLogo = LoadEditorIconSilent("UnityLogo", "d_UnityLogo")
-                    ?? EditorGUIUtility.Load("Icons/UnityLogo.png") as Texture2D;
+                Texture2D unityLogo = LoadEditorIconSilent("UnityLogo", "d_UnityLogo");
+                if (unityLogo == null)
+                {
+                    unityLogo = EditorGUIUtility.Load("Icons/UnityLogo.png") as Texture2D;
+                }
                 if (unityLogo != null)
                 {
                     PutInCache(primaryKey, unityLogo, isOwned: false, kind: IconKind.PaddedIcon);
@@ -858,8 +1061,10 @@ namespace PackageManagerQOL
             }
         }
 
-        private static Texture2D TryLoadUpmLocalIcon(string dir, in PackageEntryData pkg, string primaryKey)
+        private static Texture2D TryLoadUpmLocalIcon(string dir, in PackageEntryData pkg, string primaryKey, out bool enqueuedRemote)
         {
+            enqueuedRemote = false;
+
             // 1. Unity 公式の .icon.png を最優先でチェック
             string dotIcon = Path.Combine(dir, ".icon.png");
             if (File.Exists(dotIcon))
@@ -895,18 +1100,22 @@ namespace PackageManagerQOL
                                 PutInCache(primaryKey, diskTex, isOwned: true, kind: IconKind.PaddedIcon);
                                 return diskTex;
                             }
+                            enqueuedRemote = true;
                             EnqueueDownload(primaryKey, pkg.UniqueId, 0, iconRef, norm);
                             return null;
                         }
 
-                        string relFull = Path.Combine(dir, iconRef.Replace('/', Path.DirectorySeparatorChar));
-                        if (File.Exists(relFull))
+                        if (!string.IsNullOrEmpty(iconRef))
                         {
-                            Texture2D tex = TryLoadFileAsOptimizedThumbnail(relFull, out _);
-                            if (tex != null)
+                            string relFull = Path.Combine(dir, iconRef.Replace('/', Path.DirectorySeparatorChar));
+                            if (File.Exists(relFull))
                             {
-                                PutInCache(primaryKey, tex, isOwned: true, kind: IconKind.PaddedIcon);
-                                return tex;
+                                Texture2D tex = TryLoadFileAsOptimizedThumbnail(relFull, out _);
+                                if (tex != null)
+                                {
+                                    PutInCache(primaryKey, tex, isOwned: true, kind: IconKind.PaddedIcon);
+                                    return tex;
+                                }
                             }
                         }
                     }
@@ -1040,13 +1249,18 @@ namespace PackageManagerQOL
             try
             {
                 rawBytes = File.ReadAllBytes(filePath);
-                if (rawBytes == null || rawBytes.Length == 0) return null;
+                if (!HasValidImageHeader(rawBytes))
+                {
+                    TryDeleteCorruptCacheFile(filePath);
+                    return null;
+                }
 
                 temp = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                 temp.hideFlags = HideFlags.HideAndDontSave;
                 if (!temp.LoadImage(rawBytes, markNonReadable: false))
                 {
                     UnityEngine.Object.DestroyImmediate(temp);
+                    TryDeleteCorruptCacheFile(filePath);
                     return null;
                 }
 
@@ -1054,7 +1268,7 @@ namespace PackageManagerQOL
                 {
                     temp.wrapMode = TextureWrapMode.Clamp;
                     temp.filterMode = FilterMode.Bilinear;
-                    temp.Apply(false, false);
+                    temp.Apply(false, true);
                     return temp;
                 }
 
@@ -1066,6 +1280,26 @@ namespace PackageManagerQOL
             {
                 if (temp != null) UnityEngine.Object.DestroyImmediate(temp);
                 return null;
+            }
+        }
+
+        private static void TryDeleteCorruptCacheFile(string filePath)
+        {
+            try
+            {
+                string fullFile = Path.GetFullPath(filePath);
+                string cacheRoot = DiskCacheDir;
+                if (!cacheRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+                {
+                    cacheRoot += Path.DirectorySeparatorChar;
+                }
+                if (fullFile.StartsWith(cacheRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(fullFile))
+                {
+                    File.Delete(fullFile);
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -1082,12 +1316,13 @@ namespace PackageManagerQOL
 
             RenderTexture rt = RenderTexture.GetTemporary(dstW, dstH, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
             RenderTexture prev = RenderTexture.active;
+            Texture2D thumb = null;
             try
             {
                 Graphics.Blit(source, rt);
                 RenderTexture.active = rt;
 
-                var thumb = new Texture2D(dstW, dstH, TextureFormat.RGBA32, false);
+                thumb = new Texture2D(dstW, dstH, TextureFormat.RGBA32, false);
                 thumb.hideFlags = HideFlags.HideAndDontSave;
                 thumb.wrapMode = TextureWrapMode.Clamp;
                 thumb.filterMode = FilterMode.Bilinear;
@@ -1097,11 +1332,12 @@ namespace PackageManagerQOL
                     pngBytes = thumb.EncodeToPNG();
                 }
                 // GPU 専用にして CPU 側メモリコピーを即解放する
-                thumb.Apply(false, false);
+                thumb.Apply(false, true);
                 return thumb;
             }
             catch
             {
+                if (thumb != null) UnityEngine.Object.DestroyImmediate(thumb);
                 return null;
             }
             finally
@@ -1120,6 +1356,7 @@ namespace PackageManagerQOL
         private static void SaveBytesToDiskSilent(string path, byte[] bytes)
         {
             if (string.IsNullOrEmpty(path) || bytes == null || bytes.Length == 0) return;
+            string tmpPath = path + ".tmp";
             try
             {
                 string dir = Path.GetDirectoryName(path);
@@ -1127,10 +1364,22 @@ namespace PackageManagerQOL
                 {
                     Directory.CreateDirectory(dir);
                 }
-                File.WriteAllBytes(path, bytes);
+                File.WriteAllBytes(tmpPath, bytes);
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+                File.Move(tmpPath, path);
             }
             catch
             {
+                try
+                {
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                }
+                catch
+                {
+                }
             }
         }
 
@@ -1302,7 +1551,7 @@ namespace PackageManagerQOL
             tex.wrapMode = TextureWrapMode.Clamp;
             tex.filterMode = FilterMode.Bilinear;
             tex.SetPixels32(pixels);
-            tex.Apply(false, false);
+            tex.Apply(false, true);
             return tex;
         }
 

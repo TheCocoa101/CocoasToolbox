@@ -1,7 +1,7 @@
 {
   "name": "com.thecocoa101.missing-asset-importer",
   "displayName": "Missing Asset Importer",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "unity": "2022.3",
   "description": "Missing になっている Prefab に不足しているアセットと依存ファイルだけを元プロジェクトから GUID を維持して .unitypackage 移植するエディタ拡張ツール（Cocoa's Toolbox）",
   "author": {

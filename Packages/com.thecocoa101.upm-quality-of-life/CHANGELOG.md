@@ -2,6 +2,10 @@
 
 All notable changes to this package will be documented in this file.
 
+## [0.2.0] - 2026-12-11
+
+- Usability / Reliability 監査に伴う改善（キャッシュクリア時のダウンロードデッドロック修正とキャンセル対応、GPU 専用サムネイル生成と破損キャッシュ自動修復、一括インポートの一時停止/復号猶予・失敗理由記録・リトライ対応、UIElements フック完全クリーンアップと Queue ポップオーバーのスクロール位置保持、設定画面へ統計・ツールチップ追加）
+
 ## [0.1.1] - 2026-12-10
 
 ### Fixed

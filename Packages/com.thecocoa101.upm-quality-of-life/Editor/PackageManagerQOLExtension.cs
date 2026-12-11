@@ -29,6 +29,8 @@ namespace PackageManagerQOL
         private const string BulkImportPanelName = "pmqol-bulk-panel";
         private const string PublisherLabelName = "pmqol-publisher-label";
         private const double WindowScanIntervalSec = 0.5;
+        private const double BackgroundWindowScanIntervalSec = 4.0;
+        private const int ActiveItemsPruneThreshold = 512;
 
         private static readonly Regex s_UnityVersionRegex = new Regex(@"(\d+)\.(\d+)(?:\.(\d+))?", RegexOptions.Compiled);
         private static readonly Regex s_HtmlTagRegex = new Regex("<[^>]+>", RegexOptions.Compiled);
@@ -93,6 +95,7 @@ namespace PackageManagerQOL
             public ScrollView QueueScroll;
             public Toggle EnableToggle;
             public SliderInt IconSizeSlider;
+            public VisualElement PresetRow;
             public EnumField FitModeField;
             public Toggle MultiLineToggle;
             public SliderInt MaxLinesSlider;
@@ -102,18 +105,37 @@ namespace PackageManagerQOL
             public Toggle UnityVersionBadgeToggle;
             public Toggle RenderPipelineBadgeToggle;
             public EnumField SortModeField;
+            public EventCallback<MouseDownEvent> RootMouseDownCallback;
+            public EventCallback<KeyDownEvent> RootKeyDownCallback;
+            public string LastQueueRenderSignature;
             public bool RefreshScheduled;
             public bool EventsSubscribed;
         }
 
+        private sealed class ListViewHookRecord
+        {
+            public WeakReference<ListView> Target;
+            public Action<VisualElement, int> OriginalBind;
+            public Action<VisualElement, int> WrappedBind;
+            public EventCallback<DetachFromPanelEvent> DetachCallback;
+        }
+
+        private sealed class OverviewHookRecord
+        {
+            public WeakReference<VisualElement> Target;
+            public EventCallback<GeometryChangedEvent> GeometryCallback;
+            public EventCallback<DetachFromPanelEvent> DetachCallback;
+        }
+
         private static readonly Dictionary<int, WindowSession> s_Sessions = new Dictionary<int, WindowSession>();
-        private static readonly HashSet<int> s_HookedListViews = new HashSet<int>();
-        private static readonly HashSet<int> s_HookedOverviewElements = new HashSet<int>();
+        private static readonly Dictionary<int, ListViewHookRecord> s_HookedListViews = new Dictionary<int, ListViewHookRecord>();
+        private static readonly Dictionary<int, OverviewHookRecord> s_HookedOverviewElements = new Dictionary<int, OverviewHookRecord>();
         private static readonly Dictionary<string, List<WeakReference<VisualElement>>> s_ActiveItemsByUniqueId =
             new Dictionary<string, List<WeakReference<VisualElement>>>(StringComparer.Ordinal);
 
         private static StyleSheet s_StyleSheet;
         private static double s_NextScanTime;
+        private static double s_NextBackgroundScanTime;
         private static string s_LastUnityOrderKey = string.Empty;
         private static PublisherSortMode s_LastAppliedPublisherSort = PublisherSortMode.None;
 
@@ -132,6 +154,7 @@ namespace PackageManagerQOL
 
         private static void Cleanup()
         {
+            AssemblyReloadEvents.beforeAssemblyReload -= Cleanup;
             EditorApplication.update -= OnEditorUpdate;
             PackageManagerQOLSettings.Changed -= OnSettingsChanged;
             PackageManagerQOLSettings.CacheClearRequested -= OnCacheClearRequested;
@@ -139,10 +162,57 @@ namespace PackageManagerQOL
             PackageIconProvider.OverviewHeroReady -= OnOverviewHeroReady;
             PackageBulkImporter.StateChanged -= OnBulkImportStateChanged;
             PackageManagerReflection.UnsubscribePackageEvents();
+            PackageManagerReflection.FlushPublisherCache();
+
+            foreach (var kv in s_Sessions)
+            {
+                CleanupSession(kv.Value);
+            }
             s_Sessions.Clear();
+
+            foreach (var kv in s_HookedListViews)
+            {
+                var rec = kv.Value;
+                if (rec.Target != null && rec.Target.TryGetTarget(out var lv))
+                {
+                    if (lv.bindItem == rec.WrappedBind)
+                    {
+                        lv.bindItem = rec.OriginalBind;
+                    }
+                    if (rec.DetachCallback != null)
+                    {
+                        lv.UnregisterCallback(rec.DetachCallback);
+                    }
+                }
+            }
             s_HookedListViews.Clear();
+
+            foreach (var kv in s_HookedOverviewElements)
+            {
+                var rec = kv.Value;
+                if (rec.Target != null && rec.Target.TryGetTarget(out var el))
+                {
+                    if (rec.GeometryCallback != null) el.UnregisterCallback(rec.GeometryCallback);
+                    if (rec.DetachCallback != null) el.UnregisterCallback(rec.DetachCallback);
+                }
+            }
             s_HookedOverviewElements.Clear();
             s_ActiveItemsByUniqueId.Clear();
+        }
+
+        private static void CleanupSession(WindowSession session)
+        {
+            if (session == null || session.Root == null) return;
+            if (session.RootMouseDownCallback != null)
+            {
+                session.Root.UnregisterCallback(session.RootMouseDownCallback, TrickleDown.TrickleDown);
+                session.RootMouseDownCallback = null;
+            }
+            if (session.RootKeyDownCallback != null)
+            {
+                session.Root.UnregisterCallback(session.RootKeyDownCallback, TrickleDown.TrickleDown);
+                session.RootKeyDownCallback = null;
+            }
         }
 
         private static void OnEditorUpdate()
@@ -157,7 +227,7 @@ namespace PackageManagerQOL
                 List<int> deadIds = null;
                 foreach (var kv in s_Sessions)
                 {
-                    if (kv.Value.Window == null || kv.Value.Root == null)
+                    if (kv.Value.Window == null || kv.Value.Root == null || kv.Value.Root.panel == null)
                     {
                         if (deadIds == null) deadIds = new List<int>();
                         deadIds.Add(kv.Key);
@@ -167,11 +237,16 @@ namespace PackageManagerQOL
                 {
                     for (int i = 0; i < deadIds.Count; i++)
                     {
+                        if (s_Sessions.TryGetValue(deadIds[i], out var deadSess))
+                        {
+                            CleanupSession(deadSess);
+                        }
                         s_Sessions.Remove(deadIds[i]);
                     }
                     if (s_Sessions.Count == 0)
                     {
                         PackageManagerReflection.UnsubscribePackageEvents();
+                        s_ActiveItemsByUniqueId.Clear();
                     }
                 }
 
@@ -179,7 +254,7 @@ namespace PackageManagerQOL
                 foreach (var kv in s_Sessions)
                 {
                     var sess = kv.Value;
-                    if (sess.Window == null || sess.Root == null) continue;
+                    if (sess.Window == null || sess.Root == null || sess.Root.panel == null) continue;
                     UpdateQueueButtonAndPopover(sess);
                 }
             }
@@ -193,9 +268,10 @@ namespace PackageManagerQOL
                 return;
             }
 
-            // 未アタッチの PackageManagerWindow を検出（ドメインリロード直後や非フォーカス時にも対応）
-            if (s_Sessions.Count == 0)
+            // 未アタッチの PackageManagerWindow を低頻度で検出（非フォーカス時フォールバック）
+            if (s_Sessions.Count == 0 && now >= s_NextBackgroundScanTime)
             {
+                s_NextBackgroundScanTime = now + BackgroundWindowScanIntervalSec;
                 ScanForPackageManagerWindows();
             }
         }
@@ -224,10 +300,11 @@ namespace PackageManagerQOL
             int id = window.GetInstanceID();
             if (s_Sessions.TryGetValue(id, out var existing))
             {
-                if (existing.Window != null && existing.Root == window.rootVisualElement)
+                if (existing.Window != null && existing.Root == window.rootVisualElement && existing.Root != null && existing.Root.panel != null)
                 {
                     return;
                 }
+                CleanupSession(existing);
                 s_Sessions.Remove(id);
             }
 
@@ -283,34 +360,32 @@ namespace PackageManagerQOL
                 var existingBtn = root.Q<ToolbarButton>(ToolbarButtonName);
                 if (existingBtn != null)
                 {
-                    session.ToolbarButton = existingBtn;
+                    existingBtn.RemoveFromHierarchy();
                 }
-                else
-                {
-                    VisualElement toolbarHost = FindToolbarHost(root);
-                    if (toolbarHost != null)
-                    {
-                        var btn = new ToolbarButton(() => TogglePopover(session))
-                        {
-                            name = ToolbarButtonName,
-                            tooltip = "Package Manager QOL: Configure preview icons, layout, and compatibility indicators"
-                        };
-                        btn.AddToClassList("pmqol-toolbar-button");
-                        UpdateToolbarButtonLabel(btn);
 
-                        // toolbarSettingsMenu の直前、または右端へ挿入
-                        var settingsMenu = toolbarHost.Q("toolbarSettingsMenu");
-                        if (settingsMenu != null && settingsMenu.parent != null)
-                        {
-                            int idx = settingsMenu.parent.IndexOf(settingsMenu);
-                            settingsMenu.parent.Insert(idx, btn);
-                        }
-                        else
-                        {
-                            toolbarHost.Add(btn);
-                        }
-                        session.ToolbarButton = btn;
+                VisualElement toolbarHost = FindToolbarHost(root);
+                if (toolbarHost != null)
+                {
+                    var btn = new ToolbarButton(() => TogglePopover(session))
+                    {
+                        name = ToolbarButtonName,
+                        tooltip = "Package Manager QOL: Configure preview icons, layout, and compatibility indicators"
+                    };
+                    btn.AddToClassList("pmqol-toolbar-button");
+                    UpdateToolbarButtonLabel(btn);
+
+                    // toolbarSettingsMenu の直前、または右端へ挿入
+                    var settingsMenu = toolbarHost.Q("toolbarSettingsMenu");
+                    if (settingsMenu != null && settingsMenu.parent != null)
+                    {
+                        int idx = settingsMenu.parent.IndexOf(settingsMenu);
+                        settingsMenu.parent.Insert(idx, btn);
                     }
+                    else
+                    {
+                        toolbarHost.Add(btn);
+                    }
+                    session.ToolbarButton = btn;
                 }
             }
 
@@ -319,32 +394,30 @@ namespace PackageManagerQOL
                 var existingQueueBtn = root.Q<ToolbarButton>(QueueButtonName);
                 if (existingQueueBtn != null)
                 {
-                    session.QueueButton = existingQueueBtn;
+                    existingQueueBtn.RemoveFromHierarchy();
                 }
-                else
-                {
-                    VisualElement toolbarHost = FindToolbarHost(root);
-                    if (toolbarHost != null)
-                    {
-                        var qBtn = new ToolbarButton(() => ToggleQueuePopover(session))
-                        {
-                            name = QueueButtonName,
-                            text = "Queue \u25BE",
-                            tooltip = "View active Asset Store downloads and bulk silent import queue"
-                        };
-                        qBtn.AddToClassList("pmqol-toolbar-button");
 
-                        if (session.ToolbarButton != null && session.ToolbarButton.parent != null)
-                        {
-                            int idx = session.ToolbarButton.parent.IndexOf(session.ToolbarButton);
-                            session.ToolbarButton.parent.Insert(idx, qBtn);
-                        }
-                        else
-                        {
-                            toolbarHost.Add(qBtn);
-                        }
-                        session.QueueButton = qBtn;
+                VisualElement toolbarHost = FindToolbarHost(root);
+                if (toolbarHost != null)
+                {
+                    var qBtn = new ToolbarButton(() => ToggleQueuePopover(session))
+                    {
+                        name = QueueButtonName,
+                        text = "Queue \u25BE",
+                        tooltip = "View active Asset Store downloads and bulk silent import queue"
+                    };
+                    qBtn.AddToClassList("pmqol-toolbar-button");
+
+                    if (session.ToolbarButton != null && session.ToolbarButton.parent != null)
+                    {
+                        int idx = session.ToolbarButton.parent.IndexOf(session.ToolbarButton);
+                        session.ToolbarButton.parent.Insert(idx, qBtn);
                     }
+                    else
+                    {
+                        toolbarHost.Add(qBtn);
+                    }
+                    session.QueueButton = qBtn;
                 }
             }
 
@@ -355,6 +428,7 @@ namespace PackageManagerQOL
 
                 session.QueuePopover = BuildQueuePopover(session);
                 session.QueuePopover.style.display = DisplayStyle.None;
+                session.LastQueueRenderSignature = null;
                 root.Add(session.QueuePopover);
             }
 
@@ -369,8 +443,11 @@ namespace PackageManagerQOL
                 session.Popover = BuildPopover(session);
                 session.Popover.style.display = DisplayStyle.None;
                 root.Add(session.Popover);
+            }
 
-                root.RegisterCallback<MouseDownEvent>(evt =>
+            if (session.RootMouseDownCallback == null)
+            {
+                session.RootMouseDownCallback = evt =>
                 {
                     var target = evt.target as VisualElement;
                     if (session.Popover != null && session.Popover.style.display != DisplayStyle.None)
@@ -387,7 +464,32 @@ namespace PackageManagerQOL
                             session.QueuePopover.style.display = DisplayStyle.None;
                         }
                     }
-                }, TrickleDown.TrickleDown);
+                };
+                root.RegisterCallback(session.RootMouseDownCallback, TrickleDown.TrickleDown);
+            }
+
+            if (session.RootKeyDownCallback == null)
+            {
+                session.RootKeyDownCallback = evt =>
+                {
+                    if (evt.keyCode != KeyCode.Escape) return;
+                    bool closedAny = false;
+                    if (session.Popover != null && session.Popover.style.display != DisplayStyle.None)
+                    {
+                        session.Popover.style.display = DisplayStyle.None;
+                        closedAny = true;
+                    }
+                    if (session.QueuePopover != null && session.QueuePopover.style.display != DisplayStyle.None)
+                    {
+                        session.QueuePopover.style.display = DisplayStyle.None;
+                        closedAny = true;
+                    }
+                    if (closedAny)
+                    {
+                        evt.StopPropagation();
+                    }
+                };
+                root.RegisterCallback(session.RootKeyDownCallback, TrickleDown.TrickleDown);
             }
         }
 
@@ -441,6 +543,7 @@ namespace PackageManagerQOL
                 pBtn.AddToClassList("pmqol-preset-btn");
                 presetRow.Add(pBtn);
             }
+            session.PresetRow = presetRow;
             pop.Add(presetRow);
 
             session.FitModeField = new EnumField("Aspect Fit", PackageManagerQOLSettings.FitMode);
@@ -512,6 +615,7 @@ namespace PackageManagerQOL
             footer.Add(prefsBtn);
             pop.Add(footer);
 
+            SyncPopoverControls(session);
             return pop;
         }
 
@@ -561,12 +665,52 @@ namespace PackageManagerQOL
             {
                 if (session.Popover != null) session.Popover.style.display = DisplayStyle.None;
                 session.QueuePopover.style.display = DisplayStyle.Flex;
+                session.LastQueueRenderSignature = null;
                 UpdateQueueButtonAndPopover(session);
             }
             else
             {
                 session.QueuePopover.style.display = DisplayStyle.None;
             }
+        }
+
+        private static string BuildQueueSignature(
+            List<DownloadQueueEntry> downloads,
+            List<BulkQueueSnapshotItem> bulkItems,
+            bool bulkRunning,
+            int bulkDone,
+            int bulkFailed,
+            int bulkTotal,
+            bool canRetryFailed)
+        {
+            var sb = new StringBuilder(256);
+            sb.Append(downloads.Count).Append('|')
+              .Append(bulkRunning ? '1' : '0').Append('|')
+              .Append(bulkDone).Append('/').Append(bulkFailed).Append('/').Append(bulkTotal).Append('|')
+              .Append(canRetryFailed ? '1' : '0').Append('|');
+
+            for (int i = 0; i < downloads.Count; i++)
+            {
+                var d = downloads[i];
+                int pct = Mathf.Clamp(Mathf.RoundToInt(d.Progress01 * 100f), 0, 100);
+                sb.Append(d.ProductId).Append(':')
+                  .Append(d.StateName).Append(':')
+                  .Append(d.IsPaused ? 'P' : 'A').Append(':')
+                  .Append(pct).Append(':')
+                  .Append(d.DownloadedBytes / 65536L).Append('/')
+                  .Append(d.TotalBytes / 65536L).Append(':')
+                  .Append(d.ErrorMessage).Append(';');
+            }
+
+            sb.Append('#');
+            for (int i = 0; i < bulkItems.Count; i++)
+            {
+                var b = bulkItems[i];
+                sb.Append((int)b.Status).Append(':')
+                  .Append(b.DisplayName).Append(':')
+                  .Append(b.Detail).Append(';');
+            }
+            return sb.ToString();
         }
 
         private static void UpdateQueueButtonAndPopover(WindowSession session)
@@ -576,12 +720,17 @@ namespace PackageManagerQOL
             List<DownloadQueueEntry> downloads = PackageManagerReflection.GetActiveDownloadQueue();
             List<BulkQueueSnapshotItem> bulkItems = PackageBulkImporter.GetQueueSnapshot(
                 out bool bulkRunning, out int bulkDone, out int bulkFailed, out int bulkTotal);
+            bool canRetryFailed = PackageBulkImporter.CanRetryFailed;
 
             int activeCount = downloads.Count + PackageBulkImporter.PendingCount;
 
             if (session.QueueButton != null)
             {
-                session.QueueButton.text = activeCount > 0 ? $"Queue ({activeCount}) \u25BE" : "Queue \u25BE";
+                string nextText = activeCount > 0 ? $"Queue ({activeCount}) \u25BE" : "Queue \u25BE";
+                if (!string.Equals(session.QueueButton.text, nextText, StringComparison.Ordinal))
+                {
+                    session.QueueButton.text = nextText;
+                }
                 session.QueueButton.EnableInClassList("pmqol-queue-btn-active", activeCount > 0);
             }
 
@@ -590,6 +739,15 @@ namespace PackageManagerQOL
                 return;
             }
 
+            string signature = BuildQueueSignature(downloads, bulkItems, bulkRunning, bulkDone, bulkFailed, bulkTotal, canRetryFailed);
+            if (string.Equals(session.LastQueueRenderSignature, signature, StringComparison.Ordinal)
+                && session.QueueScroll.childCount > 0)
+            {
+                return;
+            }
+            session.LastQueueRenderSignature = signature;
+
+            Vector2 savedScroll = session.QueueScroll.scrollOffset;
             session.QueueScroll.Clear();
 
             if (downloads.Count == 0 && bulkItems.Count == 0)
@@ -615,6 +773,7 @@ namespace PackageManagerQOL
                     var abortAllBtn = new Button(() =>
                     {
                         PackageManagerReflection.TryAbortAllDownloads();
+                        session.LastQueueRenderSignature = null;
                         ScheduleRefresh(session);
                     }) { text = "Cancel All" };
                     abortAllBtn.AddToClassList("pmqol-queue-small-btn");
@@ -641,6 +800,7 @@ namespace PackageManagerQOL
                         var resumeBtn = new Button(() =>
                         {
                             PackageManagerReflection.TryResumeDownload(pid);
+                            session.LastQueueRenderSignature = null;
                             UpdateQueueButtonAndPopover(session);
                         }) { text = "Resume" };
                         resumeBtn.AddToClassList("pmqol-queue-small-btn");
@@ -651,6 +811,7 @@ namespace PackageManagerQOL
                         var pauseBtn = new Button(() =>
                         {
                             PackageManagerReflection.TryPauseDownload(pid);
+                            session.LastQueueRenderSignature = null;
                             UpdateQueueButtonAndPopover(session);
                         }) { text = "Pause" };
                         pauseBtn.AddToClassList("pmqol-queue-small-btn");
@@ -660,6 +821,7 @@ namespace PackageManagerQOL
                     var cancelBtn = new Button(() =>
                     {
                         PackageManagerReflection.TryAbortDownload(pid);
+                        session.LastQueueRenderSignature = null;
                         UpdateQueueButtonAndPopover(session);
                     }) { text = "\u00D7", tooltip = "Cancel download" };
                     cancelBtn.AddToClassList("pmqol-queue-small-btn");
@@ -669,10 +831,12 @@ namespace PackageManagerQOL
 
                     int pct = Mathf.Clamp(Mathf.RoundToInt(d.Progress01 * 100f), 0, 100);
                     string sizePart = d.TotalBytes > 0 ? $"  ({FormatBytes(d.DownloadedBytes)} / {FormatBytes(d.TotalBytes)})" : string.Empty;
-                    string metaText = d.IsPaused
-                        ? $"Paused • {pct}%{sizePart}"
-                        : $"{d.StateName} • {pct}%{sizePart}";
-                    var meta = new Label(metaText);
+                    string metaText = !string.IsNullOrEmpty(d.ErrorMessage)
+                        ? $"Error: {d.ErrorMessage}"
+                        : (d.IsPaused
+                            ? $"Paused • {pct}%{sizePart}"
+                            : $"{d.StateName} • {pct}%{sizePart}");
+                    var meta = new Label(metaText) { tooltip = metaText };
                     meta.AddToClassList("pmqol-queue-meta");
                     row.Add(meta);
 
@@ -699,26 +863,45 @@ namespace PackageManagerQOL
                 secTitle.AddToClassList("pmqol-queue-section-title");
                 secRow.Add(secTitle);
 
+                var secButtons = new VisualElement();
+                secButtons.style.flexDirection = FlexDirection.Row;
+
                 if (bulkRunning)
                 {
                     var cancelQBtn = new Button(() =>
                     {
                         PackageBulkImporter.Cancel();
+                        session.LastQueueRenderSignature = null;
                         UpdateQueueButtonAndPopover(session);
                     }) { text = "Cancel" };
                     cancelQBtn.AddToClassList("pmqol-queue-small-btn");
-                    secRow.Add(cancelQBtn);
+                    secButtons.Add(cancelQBtn);
                 }
                 else
                 {
+                    if (canRetryFailed)
+                    {
+                        var retryBtn = new Button(() =>
+                        {
+                            PackageBulkImporter.RetryFailed();
+                            session.LastQueueRenderSignature = null;
+                            UpdateQueueButtonAndPopover(session);
+                        }) { text = "Retry Failed", tooltip = "Retry all failed or cancelled packages" };
+                        retryBtn.AddToClassList("pmqol-queue-small-btn");
+                        secButtons.Add(retryBtn);
+                    }
+
                     var clearBtn = new Button(() =>
                     {
                         PackageBulkImporter.ClearHistory();
+                        session.LastQueueRenderSignature = null;
                         UpdateQueueButtonAndPopover(session);
                     }) { text = "Clear" };
                     clearBtn.AddToClassList("pmqol-queue-small-btn");
-                    secRow.Add(clearBtn);
+                    secButtons.Add(clearBtn);
                 }
+
+                secRow.Add(secButtons);
                 session.QueueScroll.Add(secRow);
 
                 for (int i = 0; i < bulkItems.Count; i++)
@@ -736,13 +919,15 @@ namespace PackageManagerQOL
                     nameLbl.AddToClassList("pmqol-queue-name");
                     row.Add(nameLbl);
 
-                    var meta = new Label(b.Detail);
+                    var meta = new Label(b.Detail) { tooltip = b.Detail };
                     meta.AddToClassList("pmqol-queue-meta");
                     row.Add(meta);
 
                     session.QueueScroll.Add(row);
                 }
             }
+
+            session.QueueScroll.scrollOffset = savedScroll;
         }
 
         private static string FormatBytes(long bytes)
@@ -755,10 +940,13 @@ namespace PackageManagerQOL
 
         private static void SyncPopoverControls(WindowSession session)
         {
-            session.EnableToggle?.SetValueWithoutNotify(PackageManagerQOLSettings.Enabled);
+            bool enabled = PackageManagerQOLSettings.Enabled;
+            bool multiLine = PackageManagerQOLSettings.MultiLineNames;
+
+            session.EnableToggle?.SetValueWithoutNotify(enabled);
             session.IconSizeSlider?.SetValueWithoutNotify(PackageManagerQOLSettings.IconSize);
             session.FitModeField?.SetValueWithoutNotify(PackageManagerQOLSettings.FitMode);
-            session.MultiLineToggle?.SetValueWithoutNotify(PackageManagerQOLSettings.MultiLineNames);
+            session.MultiLineToggle?.SetValueWithoutNotify(multiLine);
             session.MaxLinesSlider?.SetValueWithoutNotify(PackageManagerQOLSettings.MaxNameLines);
             session.UpmIconsToggle?.SetValueWithoutNotify(PackageManagerQOLSettings.ShowUpmIcons);
             session.FallbackBadgesToggle?.SetValueWithoutNotify(PackageManagerQOLSettings.ShowFallbackBadges);
@@ -766,6 +954,19 @@ namespace PackageManagerQOL
             session.UnityVersionBadgeToggle?.SetValueWithoutNotify(PackageManagerQOLSettings.ShowUnityVersionBadge);
             session.RenderPipelineBadgeToggle?.SetValueWithoutNotify(PackageManagerQOLSettings.ShowRenderPipelineBadge);
             session.SortModeField?.SetValueWithoutNotify(PackageManagerQOLSettings.PublisherSort);
+
+            session.IconSizeSlider?.SetEnabled(enabled);
+            session.PresetRow?.SetEnabled(enabled);
+            session.FitModeField?.SetEnabled(enabled);
+            session.MultiLineToggle?.SetEnabled(enabled);
+            session.MaxLinesSlider?.SetEnabled(enabled && multiLine);
+            session.UpmIconsToggle?.SetEnabled(enabled);
+            session.FallbackBadgesToggle?.SetEnabled(enabled);
+            session.OverviewHeroToggle?.SetEnabled(enabled);
+            session.UnityVersionBadgeToggle?.SetEnabled(enabled);
+            session.RenderPipelineBadgeToggle?.SetEnabled(enabled);
+            session.SortModeField?.SetEnabled(enabled);
+
             UpdateToolbarButtonLabel(session.ToolbarButton);
         }
 
@@ -811,16 +1012,44 @@ namespace PackageManagerQOL
                 }
 
                 int hash = listView.GetHashCode();
-                if (s_HookedListViews.Add(hash))
+                if (!s_HookedListViews.TryGetValue(hash, out var existing)
+                    || existing.Target == null
+                    || !existing.Target.TryGetTarget(out var existingLv)
+                    || !ReferenceEquals(existingLv, listView)
+                    || listView.bindItem != existing.WrappedBind)
                 {
                     var originalBind = listView.bindItem;
-                    listView.bindItem = (element, index) =>
+                    Action<VisualElement, int> wrappedBind = (element, index) =>
                     {
                         originalBind?.Invoke(element, index);
                         EnhancePackageItem(element, isVirtualizedList: true);
                     };
 
-                    listView.RegisterCallback<DetachFromPanelEvent>(_ => s_HookedListViews.Remove(hash));
+                    var record = new ListViewHookRecord
+                    {
+                        Target = new WeakReference<ListView>(listView),
+                        OriginalBind = originalBind,
+                        WrappedBind = wrappedBind
+                    };
+
+                    EventCallback<DetachFromPanelEvent> detachCb = null;
+                    detachCb = _ =>
+                    {
+                        if (listView.bindItem == wrappedBind)
+                        {
+                            listView.bindItem = originalBind;
+                        }
+                        listView.UnregisterCallback(detachCb);
+                        if (s_HookedListViews.TryGetValue(hash, out var current) && ReferenceEquals(current, record))
+                        {
+                            s_HookedListViews.Remove(hash);
+                        }
+                    };
+                    record.DetachCallback = detachCb;
+
+                    listView.bindItem = wrappedBind;
+                    listView.RegisterCallback(detachCb);
+                    s_HookedListViews[hash] = record;
                 }
 
                 SyncListViewRowHeight(listView, forceRefreshItems: false);
@@ -844,7 +1073,15 @@ namespace PackageManagerQOL
 
         private static void OnSettingsChanged()
         {
-            if (s_LastAppliedPublisherSort != PublisherSortMode.None
+            PackageIconProvider.EnforceMemoryBudget();
+
+            if (s_LastAppliedPublisherSort == PublisherSortMode.None
+                && PackageManagerQOLSettings.Enabled
+                && PackageManagerQOLSettings.PublisherSort != PublisherSortMode.None)
+            {
+                PackageManagerReflection.TryGetCurrentUnityOrder(out s_LastUnityOrderKey);
+            }
+            else if (s_LastAppliedPublisherSort != PublisherSortMode.None
                 && (PackageManagerQOLSettings.PublisherSort == PublisherSortMode.None || !PackageManagerQOLSettings.Enabled))
             {
                 s_LastAppliedPublisherSort = PublisherSortMode.None;
@@ -892,8 +1129,21 @@ namespace PackageManagerQOL
 
         private static void OnCacheClearRequested()
         {
+            ClearActiveImageReferences();
             PackageIconProvider.ClearAllCaches(clearDiskCache: true);
             ScheduleRefreshAllSessions();
+        }
+
+        private static void ClearActiveImageReferences()
+        {
+            foreach (var kv in s_Sessions)
+            {
+                var root = kv.Value.Root;
+                if (root == null) continue;
+                root.Query<Image>(IconImageName).ForEach(img => img.image = null);
+                var heroImg = root.Q<Image>(OverviewHeroImageName);
+                if (heroImg != null) heroImg.image = null;
+            }
         }
 
         private static void ScheduleRefreshAllSessions()
@@ -965,6 +1215,8 @@ namespace PackageManagerQOL
                 if (session.Window == null || session.Root == null) continue;
                 UpdateToolbarButtonLabel(session.ToolbarButton);
                 EnhanceMultiSelectPanel(session);
+                session.LastQueueRenderSignature = null;
+                UpdateQueueButtonAndPopover(session);
                 session.Window.Repaint();
             }
         }
@@ -1106,9 +1358,16 @@ namespace PackageManagerQOL
         {
             if (session == null || session.Root == null) return;
             ToolbarMenu orderingMenu = PackageManagerReflection.FindOrderingMenu(session.Root);
-            if (orderingMenu == null) return;
+            if (orderingMenu == null || orderingMenu.menu == null) return;
 
-            if (!PackageManagerQOLSettings.Enabled) return;
+            if (!PackageManagerQOLSettings.Enabled)
+            {
+                if (!string.IsNullOrEmpty(orderingMenu.text) && orderingMenu.text.StartsWith("Sort: Publisher", StringComparison.Ordinal))
+                {
+                    orderingMenu.text = "Sort";
+                }
+                return;
+            }
 
             const string ascLabel = "Publisher \u2191";
             const string descLabel = "Publisher \u2193";
@@ -1130,15 +1389,19 @@ namespace PackageManagerQOL
                 orderingMenu.menu.AppendAction(
                     ascLabel,
                     _ => SetPublisherSortMode(PublisherSortMode.PublisherAsc),
-                    _ => PackageManagerQOLSettings.PublisherSort == PublisherSortMode.PublisherAsc
-                        ? DropdownMenuAction.Status.Checked
-                        : DropdownMenuAction.Status.Normal);
+                    _ => !PackageManagerQOLSettings.Enabled
+                        ? DropdownMenuAction.Status.Hidden
+                        : (PackageManagerQOLSettings.PublisherSort == PublisherSortMode.PublisherAsc
+                            ? DropdownMenuAction.Status.Checked
+                            : DropdownMenuAction.Status.Normal));
                 orderingMenu.menu.AppendAction(
                     descLabel,
                     _ => SetPublisherSortMode(PublisherSortMode.PublisherDesc),
-                    _ => PackageManagerQOLSettings.PublisherSort == PublisherSortMode.PublisherDesc
-                        ? DropdownMenuAction.Status.Checked
-                        : DropdownMenuAction.Status.Normal);
+                    _ => !PackageManagerQOLSettings.Enabled
+                        ? DropdownMenuAction.Status.Hidden
+                        : (PackageManagerQOLSettings.PublisherSort == PublisherSortMode.PublisherDesc
+                            ? DropdownMenuAction.Status.Checked
+                            : DropdownMenuAction.Status.Normal));
             }
 
             if (PackageManagerQOLSettings.PublisherSort != PublisherSortMode.None)
@@ -1245,18 +1508,21 @@ namespace PackageManagerQOL
                 }
                 if (pkgItems.Count <= 1) return;
 
-                var sorted = new List<VisualElement>(pkgItems);
-                sorted.Sort((elA, elB) =>
+                var keyedItems = new List<(VisualElement el, string uid)>(pkgItems.Count);
+                for (int i = 0; i < pkgItems.Count; i++)
                 {
-                    string uidA = PackageManagerReflection.TryExtractPackageData(elA, out var dA) ? dA.UniqueId : string.Empty;
-                    string uidB = PackageManagerReflection.TryExtractPackageData(elB, out var dB) ? dB.UniqueId : string.Empty;
-                    return CompareByUniqueId(uidA, uidB);
-                });
+                    string uid = PackageManagerReflection.TryExtractPackageUniqueId(pkgItems[i], out string extractedUid)
+                        ? extractedUid
+                        : string.Empty;
+                    keyedItems.Add((pkgItems[i], uid));
+                }
+
+                keyedItems.Sort((a, b) => CompareByUniqueId(a.uid, b.uid));
 
                 bool changed = false;
                 for (int i = 0; i < pkgItems.Count; i++)
                 {
-                    if (pkgItems[i] != sorted[i])
+                    if (pkgItems[i] != keyedItems[i].el)
                     {
                         changed = true;
                         break;
@@ -1264,9 +1530,9 @@ namespace PackageManagerQOL
                 }
                 if (!changed) return;
 
-                for (int i = 0; i < sorted.Count; i++)
+                for (int i = 0; i < keyedItems.Count; i++)
                 {
-                    sorted[i].BringToFront();
+                    keyedItems[i].el.BringToFront();
                 }
             });
         }
@@ -1298,9 +1564,12 @@ namespace PackageManagerQOL
             if (overviewContent == null) return;
 
             int ovHash = overviewContent.GetHashCode();
-            if (s_HookedOverviewElements.Add(ovHash))
+            if (!s_HookedOverviewElements.TryGetValue(ovHash, out var existingOv)
+                || existingOv.Target == null
+                || !existingOv.Target.TryGetTarget(out var existingEl)
+                || !ReferenceEquals(existingEl, overviewContent))
             {
-                overviewContent.RegisterCallback<GeometryChangedEvent>(_ =>
+                EventCallback<GeometryChangedEvent> geoCb = _ =>
                 {
                     var heroContainer = overviewContent.Q(OverviewHeroContainerName);
                     if (heroContainer == null || heroContainer.style.display == DisplayStyle.None) return;
@@ -1309,8 +1578,29 @@ namespace PackageManagerQOL
                     {
                         ApplyHeroImageSize(overviewContent, heroContainer, tex);
                     }
-                });
-                overviewContent.RegisterCallback<DetachFromPanelEvent>(_ => s_HookedOverviewElements.Remove(ovHash));
+                };
+
+                var record = new OverviewHookRecord
+                {
+                    Target = new WeakReference<VisualElement>(overviewContent),
+                    GeometryCallback = geoCb
+                };
+
+                EventCallback<DetachFromPanelEvent> detachCb = null;
+                detachCb = _ =>
+                {
+                    overviewContent.UnregisterCallback(geoCb);
+                    overviewContent.UnregisterCallback(detachCb);
+                    if (s_HookedOverviewElements.TryGetValue(ovHash, out var current) && ReferenceEquals(current, record))
+                    {
+                        s_HookedOverviewElements.Remove(ovHash);
+                    }
+                };
+                record.DetachCallback = detachCb;
+
+                overviewContent.RegisterCallback(geoCb);
+                overviewContent.RegisterCallback(detachCb);
+                s_HookedOverviewElements[ovHash] = record;
             }
 
             bool hasDetails = PackageManagerReflection.TryExtractSelectedDetailsData(session.Root, out PackageDetailsData details);
@@ -1349,9 +1639,10 @@ namespace PackageManagerQOL
                 heroImage.AddToClassList("pmqol-overview-hero-image");
                 heroContainer.Add(heroImage);
 
-                heroContainer.RegisterCallback<ClickEvent>(_ =>
+                heroContainer.RegisterCallback<ClickEvent>(evt =>
                 {
-                    PackageManagerReflection.TrySelectDetailsTab(session.Root, "images");
+                    VisualElement rootEl = (evt.currentTarget as VisualElement)?.panel?.visualTree ?? session.Root;
+                    PackageManagerReflection.TrySelectDetailsTab(rootEl, "images");
                 });
 
                 VisualElement detailDescription = overviewContent.Q("detailDescription");
@@ -1814,8 +2105,21 @@ namespace PackageManagerQOL
         {
             if (el == null) return string.Empty;
             if (el is TextElement te) return te.text ?? string.Empty;
-            var valProp = el.GetType().GetProperty("value");
-            if (valProp != null) return valProp.GetValue(el) as string ?? string.Empty;
+            if (el is INotifyValueChanged<string> strField) return strField.value ?? string.Empty;
+            try
+            {
+                for (Type cur = el.GetType(); cur != null; cur = cur.BaseType)
+                {
+                    var valProp = cur.GetProperty("value", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
+                    if (valProp != null)
+                    {
+                        return valProp.GetValue(el) as string ?? string.Empty;
+                    }
+                }
+            }
+            catch
+            {
+            }
             return string.Empty;
         }
 
@@ -2020,9 +2324,15 @@ namespace PackageManagerQOL
                     expanderHidden.style.marginRight = StyleKeyword.Null;
                 }
                 mainItem.RemoveFromClassList("pmqol-row");
+                mainItem.style.alignItems = StyleKeyword.Null;
                 leftContainer.style.minWidth = StyleKeyword.Null;
+                leftContainer.style.flexGrow = StyleKeyword.Null;
+                leftContainer.style.flexShrink = StyleKeyword.Null;
+                leftContainer.style.alignItems = StyleKeyword.Null;
                 nameLabel.RemoveFromClassList("pmqol-name-multiline");
                 nameLabel.style.whiteSpace = WhiteSpace.NoWrap;
+                nameLabel.style.overflow = StyleKeyword.Null;
+                nameLabel.style.textOverflow = StyleKeyword.Null;
                 nameLabel.style.maxHeight = StyleKeyword.None;
                 mainItem.style.height = PackageManagerQOLSettings.DefaultUnityRowHeight;
                 mainItem.style.minHeight = PackageManagerQOLSettings.DefaultUnityRowHeight;
@@ -2214,6 +2524,11 @@ namespace PackageManagerQOL
         {
             if (string.IsNullOrEmpty(uniqueId) || itemElement == null) return;
 
+            if (s_ActiveItemsByUniqueId.Count > ActiveItemsPruneThreshold)
+            {
+                PruneDeadActiveItems();
+            }
+
             if (!s_ActiveItemsByUniqueId.TryGetValue(uniqueId, out var list))
             {
                 list = new List<WeakReference<VisualElement>>(2);
@@ -2233,6 +2548,34 @@ namespace PackageManagerQOL
             }
 
             list.Add(new WeakReference<VisualElement>(itemElement));
+        }
+
+        private static void PruneDeadActiveItems()
+        {
+            List<string> emptyKeys = null;
+            foreach (var kv in s_ActiveItemsByUniqueId)
+            {
+                var list = kv.Value;
+                for (int i = list.Count - 1; i >= 0; i--)
+                {
+                    if (!list[i].TryGetTarget(out var existing) || existing.panel == null)
+                    {
+                        list.RemoveAt(i);
+                    }
+                }
+                if (list.Count == 0)
+                {
+                    if (emptyKeys == null) emptyKeys = new List<string>();
+                    emptyKeys.Add(kv.Key);
+                }
+            }
+            if (emptyKeys != null)
+            {
+                for (int i = 0; i < emptyKeys.Count; i++)
+                {
+                    s_ActiveItemsByUniqueId.Remove(emptyKeys[i]);
+                }
+            }
         }
 
         private static void OnIconReady(string uniqueId)
@@ -2267,7 +2610,10 @@ namespace PackageManagerQOL
 
             foreach (var kv in s_Sessions)
             {
-                kv.Value.Window?.Repaint();
+                if (kv.Value.Window != null)
+                {
+                    kv.Value.Window.Repaint();
+                }
             }
 
             if (list.Count == 0)
