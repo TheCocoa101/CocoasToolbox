@@ -1,6 +1,6 @@
 # Hair Mesh Core
 
-`Hair Mesh Color Changer` / `Hair Mesh Deleter` が共通で使用する、メッシュアイランド解析・ポーズ追従レイキャスト・UV テクスチャビュワー・SceneView オーバーレイ描画・Linear/sRGB テクスチャ処理を提供する共通コアライブラリ（`v0.2.0` / Cocoa's Toolbox）です。
+`Hair Mesh Color Changer` / `Hair Mesh Deleter` が共通で使用する、メッシュアイランド解析・ポーズ追従レイキャスト・UV テクスチャビュワー・SceneView オーバーレイ描画・Linear/sRGB テクスチャ処理を提供する共通コアライブラリ（`v0.2.1` / Cocoa's Toolbox）です。
 
 > [!WARNING]
 > **注意事項・免責事項**  

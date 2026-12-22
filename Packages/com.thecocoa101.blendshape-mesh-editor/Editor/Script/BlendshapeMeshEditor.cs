@@ -89,6 +89,36 @@ public class BlendshapeMeshEditor : EditorWindow
         SaveAssetOnly = 2
     }
 
+    public enum ConformDirectionMode
+    {
+        IndentFromFront = 0,
+        PushOutToSurface = 1
+    }
+
+    public enum ConformProjectionMode
+    {
+        OneSidedRaycast = 0,
+        ClosestSurfaceInside = 1
+    }
+
+    private const int MAX_UNDO_STEPS = 64;
+
+    private sealed class EditHistoryStep
+    {
+        public string Label;
+        public string UndoGroupName;
+        public int[] ChangedVertices;
+        public Vector3[] BeforeDeltas;
+        public Vector3[] AfterDeltas;
+        public Vector3[] BeforeNormalDeltas;
+        public Vector3[] AfterNormalDeltas;
+        public Vector3[] BeforeTangentDeltas;
+        public Vector3[] AfterTangentDeltas;
+        public bool HasSelectionChange;
+        public int[] BeforeSelection;
+        public int[] AfterSelection;
+    }
+
     // ─────────────────────────────────────────────────────────
     //  シリアライズ状態
     // ─────────────────────────────────────────────────────────
@@ -135,9 +165,25 @@ public class BlendshapeMeshEditor : EditorWindow
     [SerializeField] private string _saveFolderPath = "";
     [SerializeField] private bool _autoSetWeightAfterSave = true;
 
-    // 頂点ごとのローカル BlendShape デルタ（バインドポーズ空間・Undo/ドメインリロード対応）
+    // Undo 設定
+    [SerializeField] private bool _recordSelectionUndo = false;
+
+    // ターゲットメッシュ片面めり込み変形（Conform / 押し当て）設定
+    [SerializeField] private GameObject _conformTargetGo;
+    [SerializeField] private Renderer _conformTargetRenderer;
+    [SerializeField] private ConformDirectionMode _conformDirectionMode = ConformDirectionMode.IndentFromFront;
+    [SerializeField] private ConformProjectionMode _conformProjectionMode = ConformProjectionMode.OneSidedRaycast;
+    [SerializeField] private float _conformMaxDepth = 0.10f;
+    [SerializeField] private float _conformSurfaceOffset = 0.002f;
+    [SerializeField] private float _conformStrength = 1.0f;
+    [SerializeField] private float _conformFalloffRadius = 0.015f;
+    [SerializeField] private int _conformSmoothIterations = 1;
+    [SerializeField] private bool _conformSelectedOnly = false;
+    [SerializeField] private bool _conformFlipColliderNormal = false;
+
+    // 頂点ごとのローカル BlendShape デルタ（バインドポーズ空間・ドメインリロード維持）
     [SerializeField] private Vector3[] _localDeltas;
-    // 選択クラスタIDのシリアライズ用ストレージ（Undo/ドメインリロード対応）
+    // 選択クラスタIDのシリアライズ用ストレージ（ドメインリロード維持）
     [SerializeField] private List<int> _selectedClusterStorage = new List<int>();
     [SerializeField] private bool _hasUnsavedEdits = false;
 
@@ -147,6 +193,7 @@ public class BlendshapeMeshEditor : EditorWindow
     [SerializeField] private bool _foldTools = true;
     [SerializeField] private bool _foldProportional = true;
     [SerializeField] private bool _foldQuickDeform = true;
+    [SerializeField] private bool _foldConform = true;
     [SerializeField] private bool _foldSave = true;
     [SerializeField] private string _statusMessage = "";
     [SerializeField] private MessageType _statusType = MessageType.Info;
@@ -218,6 +265,37 @@ public class BlendshapeMeshEditor : EditorWindow
     // 元の BlendShape ウェイト退避（既存シェイプ修正時、二重変形を防ぐため編集中のみ 0 にする）
     private int _suppressedSourceShapeIndex = -1;
     private float _savedSourceShapeWeight = -1f;
+
+    // 専用スパース Undo/Redo 履歴（Unity Undo ブリッジ付き）
+    private BSEditUndoProxy _undoProxy;
+    private readonly List<EditHistoryStep> _history = new List<EditHistoryStep>();
+    private int _historyBaseCursor = 0;
+    private int _appliedHistoryCursor = 0;
+    private bool _canUseNativeRedo = false;
+    private bool _hasActiveDeformTx = false;
+    private string _txLabel;
+    private Vector3[] _txBeforeDeltas;
+    private Vector3[] _txBeforeNormalDeltas;
+    private Vector3[] _txBeforeTangentDeltas;
+    private bool _hasActiveSelectionTx = false;
+    private string _selectionTxLabel;
+    private int[] _txBeforeSelection;
+
+    // 片面めり込み変形（Conform）ランタイム状態
+    private readonly List<Renderer> _conformCandidateRenderers = new List<Renderer>();
+    private string[] _conformCandidateNames = Array.Empty<string>();
+    private BSEditTargetMeshBVH _conformBvh;
+    private int _lastColliderSignature = 0;
+    private bool _liveConformActive = false;
+    private bool _conformManipulateTarget = false;
+    private Vector3[] _liveConformBaseDeltas;
+    private Vector3[] _liveConformBaseClusterPos;
+    private Vector3[] _liveConformBaseClusterNorm;
+    private readonly HashSet<int> _lastConformHitClusters = new HashSet<int>();
+    private int _lastConformAffectedCount = 0;
+    private double _lastLiveConformPollTime = 0.0;
+    private bool _conformParamsDirty = false;
+    private string _conformValidationError = "";
 
     // Unity 標準ツールギズモの非表示退避
     private bool _didHideUnityTools = false;
@@ -297,6 +375,8 @@ public class BlendshapeMeshEditor : EditorWindow
 
         SceneView.duringSceneGui -= OnSceneGUI;
         SceneView.duringSceneGui += OnSceneGUI;
+        EditorApplication.update -= OnEditorUpdate;
+        EditorApplication.update += OnEditorUpdate;
         Undo.undoRedoPerformed -= OnUndoRedo;
         Undo.undoRedoPerformed += OnUndoRedo;
         AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
@@ -314,9 +394,16 @@ public class BlendshapeMeshEditor : EditorWindow
         PrefabStage.prefabStageClosing -= OnPrefabStageClosing;
         PrefabStage.prefabStageClosing += OnPrefabStageClosing;
 
+        EnsureUndoProxy();
+
         if (_targetRootOrGo != null)
         {
             RefreshCandidateSMRs(_targetRootOrGo);
+        }
+
+        if (_conformTargetGo != null)
+        {
+            RefreshConformCandidateRenderers(_conformTargetGo, preserveSelection: true);
         }
 
         if (_activeSMR != null)
@@ -334,6 +421,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void OnDisable()
     {
         SceneView.duringSceneGui -= OnSceneGUI;
+        EditorApplication.update -= OnEditorUpdate;
         Undo.undoRedoPerformed -= OnUndoRedo;
         AssemblyReloadEvents.beforeAssemblyReload -= OnBeforeAssemblyReload;
         EditorApplication.playModeStateChanged -= OnPlayModeChange;
@@ -342,35 +430,57 @@ public class BlendshapeMeshEditor : EditorWindow
         PrefabStage.prefabSaving -= OnPrefabSaving;
         PrefabStage.prefabSaved -= OnPrefabSaved;
         PrefabStage.prefabStageClosing -= OnPrefabStageClosing;
+        DeactivateLiveConform(restoreBase: false);
         CancelActiveInteractions();
         StopPreviewAndRestore();
         CleanupOverlayMaterials();
+        DisposeConformResources();
+        DestroyUndoProxy();
         _skinning?.Dispose();
         _skinning = null;
     }
 
     private void OnDestroy()
     {
+        DeactivateLiveConform(restoreBase: false);
         CancelActiveInteractions();
         StopPreviewAndRestore();
         CleanupOverlayMaterials();
+        DisposeConformResources();
+        DestroyUndoProxy();
         _skinning?.Dispose();
         _skinning = null;
     }
 
     private void OnBeforeAssemblyReload()
     {
+        DeactivateLiveConform(restoreBase: false);
         CancelActiveInteractions();
         StopPreviewAndRestore();
         CleanupOverlayMaterials();
+        DisposeConformResources();
+        DestroyUndoProxy();
         _skinning?.Dispose();
         _skinning = null;
+    }
+
+    private void OnEditorUpdate()
+    {
+        if (!_liveConformActive || !_editModeActive) return;
+
+        double now = EditorApplication.timeSinceStartup;
+        if (!_conformParamsDirty && now - _lastLiveConformPollTime < 0.04)
+            return;
+        _lastLiveConformPollTime = now;
+
+        UpdateLiveConformIfNeeded(force: _conformParamsDirty);
     }
 
     private void OnPlayModeChange(PlayModeStateChange state)
     {
         if (state == PlayModeStateChange.ExitingEditMode)
         {
+            DeactivateLiveConform(restoreBase: false);
             CancelActiveInteractions();
             _editModeActive = false;
             StopPreviewAndRestore();
@@ -396,7 +506,8 @@ public class BlendshapeMeshEditor : EditorWindow
             if (_editModeActive && _activeSMR != null && _originalSharedMesh != null && _isMeshReadable && !_isTargetPersistentAsset)
             {
                 SuppressSourceShapeWeightIfNeeded();
-                HideUnityTools();
+                if (!(_liveConformActive && _conformManipulateTarget))
+                    HideUnityTools();
                 ApplyPreviewMesh();
             }
         }
@@ -420,7 +531,8 @@ public class BlendshapeMeshEditor : EditorWindow
             if (_editModeActive && _activeSMR != null && _originalSharedMesh != null && _isMeshReadable && !_isTargetPersistentAsset)
             {
                 SuppressSourceShapeWeightIfNeeded();
-                HideUnityTools();
+                if (!(_liveConformActive && _conformManipulateTarget))
+                    HideUnityTools();
                 ApplyPreviewMesh();
             }
         }
@@ -430,9 +542,10 @@ public class BlendshapeMeshEditor : EditorWindow
     {
         if (stage == null) return;
         bool affectsTarget = _activeSMR == null || _activeSMR.gameObject.scene == stage.scene;
-        if (affectsTarget && (_previewApplied || _editModeActive || _didHideUnityTools))
+        if (affectsTarget && (_previewApplied || _editModeActive || _didHideUnityTools || _liveConformActive))
         {
             _restorePreviewAfterPrefabSave = false;
+            DeactivateLiveConform(restoreBase: false);
             CancelActiveInteractions();
             _editModeActive = false;
             StopPreviewAndRestore();
@@ -456,13 +569,399 @@ public class BlendshapeMeshEditor : EditorWindow
 
     public override void DiscardChanges()
     {
+        DeactivateLiveConform(restoreBase: false);
         CancelActiveInteractions();
         _editModeActive = false;
         StopPreviewAndRestore();
+        ClearUndoHistory();
         if (_localDeltas != null)
             Array.Clear(_localDeltas, 0, _localDeltas.Length);
         SetUnsavedEdits(false);
         base.DiscardChanges();
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  専用スパース Undo / Redo エンジン（Unity Undo ブリッジ対応）
+    // ─────────────────────────────────────────────────────────
+
+    private bool CanUndo => _appliedHistoryCursor > _historyBaseCursor;
+    private bool CanRedo => _appliedHistoryCursor < _historyBaseCursor + _history.Count;
+    private int UndoStepsAvailable => Mathf.Max(0, _appliedHistoryCursor - _historyBaseCursor);
+    private int RedoStepsAvailable => Mathf.Max(0, (_historyBaseCursor + _history.Count) - _appliedHistoryCursor);
+
+    private string NextUndoLabel => CanUndo ? _history[_appliedHistoryCursor - _historyBaseCursor - 1].Label : "";
+    private string NextRedoLabel => CanRedo ? _history[_appliedHistoryCursor - _historyBaseCursor].Label : "";
+
+    private void EnsureUndoProxy()
+    {
+        if (_undoProxy == null)
+        {
+            _undoProxy = CreateInstance<BSEditUndoProxy>();
+            _undoProxy.name = "BSEdit_UndoProxy";
+            _undoProxy.hideFlags = HideFlags.HideAndDontSave;
+            _undoProxy.Cursor = _appliedHistoryCursor;
+        }
+    }
+
+    private void DestroyUndoProxy()
+    {
+        if (_undoProxy != null)
+        {
+            Undo.ClearUndo(_undoProxy);
+            DestroyImmediate(_undoProxy);
+            _undoProxy = null;
+        }
+        _history.Clear();
+        _historyBaseCursor = 0;
+        _appliedHistoryCursor = 0;
+        _canUseNativeRedo = false;
+        _hasActiveDeformTx = false;
+        _txBeforeDeltas = null;
+        _txBeforeNormalDeltas = null;
+        _txBeforeTangentDeltas = null;
+        _hasActiveSelectionTx = false;
+        _txBeforeSelection = null;
+    }
+
+    private void ClearUndoHistory()
+    {
+        _history.Clear();
+        _historyBaseCursor = 0;
+        _appliedHistoryCursor = 0;
+        _canUseNativeRedo = false;
+        _hasActiveDeformTx = false;
+        _txBeforeDeltas = null;
+        _txBeforeNormalDeltas = null;
+        _txBeforeTangentDeltas = null;
+        _hasActiveSelectionTx = false;
+        _txBeforeSelection = null;
+        if (_undoProxy != null)
+        {
+            Undo.ClearUndo(_undoProxy);
+            _undoProxy.Cursor = 0;
+        }
+    }
+
+    private void BeginDeformTransaction(string label, bool captureNormalTangent = false)
+    {
+        if (_localDeltas == null) return;
+        _hasActiveDeformTx = true;
+        _txLabel = string.IsNullOrEmpty(label) ? "メッシュ変形" : label;
+        _txBeforeDeltas = (Vector3[])_localDeltas.Clone();
+        _txBeforeNormalDeltas = (captureNormalTangent && _loadedSourceNormalDeltas != null)
+            ? (Vector3[])_loadedSourceNormalDeltas.Clone()
+            : null;
+        _txBeforeTangentDeltas = (captureNormalTangent && _loadedSourceTangentDeltas != null)
+            ? (Vector3[])_loadedSourceTangentDeltas.Clone()
+            : null;
+    }
+
+    private void CommitDeformTransaction()
+    {
+        if (!_hasActiveDeformTx) return;
+        _hasActiveDeformTx = false;
+
+        Vector3[] before = _txBeforeDeltas;
+        Vector3[] beforeN = _txBeforeNormalDeltas;
+        Vector3[] beforeT = _txBeforeTangentDeltas;
+        string label = _txLabel;
+        _txBeforeDeltas = null;
+        _txBeforeNormalDeltas = null;
+        _txBeforeTangentDeltas = null;
+        _txLabel = null;
+
+        if (before == null || _localDeltas == null || before.Length != _localDeltas.Length)
+            return;
+
+        PushDeltaDiffStep(label, before, _localDeltas, beforeN, _loadedSourceNormalDeltas, beforeT, _loadedSourceTangentDeltas);
+    }
+
+    private void CancelDeformTransaction()
+    {
+        if (!_hasActiveDeformTx) return;
+        _hasActiveDeformTx = false;
+
+        if (_txBeforeDeltas != null && _localDeltas != null && _txBeforeDeltas.Length == _localDeltas.Length)
+        {
+            Array.Copy(_txBeforeDeltas, _localDeltas, _localDeltas.Length);
+        }
+        if (_txBeforeNormalDeltas != null && _loadedSourceNormalDeltas != null && _txBeforeNormalDeltas.Length == _loadedSourceNormalDeltas.Length)
+        {
+            Array.Copy(_txBeforeNormalDeltas, _loadedSourceNormalDeltas, _loadedSourceNormalDeltas.Length);
+        }
+        if (_txBeforeTangentDeltas != null && _loadedSourceTangentDeltas != null && _txBeforeTangentDeltas.Length == _loadedSourceTangentDeltas.Length)
+        {
+            Array.Copy(_txBeforeTangentDeltas, _loadedSourceTangentDeltas, _loadedSourceTangentDeltas.Length);
+        }
+
+        _txBeforeDeltas = null;
+        _txBeforeNormalDeltas = null;
+        _txBeforeTangentDeltas = null;
+        _txLabel = null;
+
+        SyncUnsavedState();
+        if (_editModeActive) ApplyPreviewMesh();
+        Repaint();
+        SceneView.RepaintAll();
+    }
+
+    private void BeginSelectionTransaction(string label)
+    {
+        if (!_recordSelectionUndo) return;
+        _hasActiveSelectionTx = true;
+        _selectionTxLabel = string.IsNullOrEmpty(label) ? "選択変更" : label;
+        _txBeforeSelection = SnapshotSelectionSorted();
+    }
+
+    private void CommitSelectionTransaction()
+    {
+        if (!_hasActiveSelectionTx) return;
+        _hasActiveSelectionTx = false;
+
+        int[] beforeSel = _txBeforeSelection;
+        string label = _selectionTxLabel;
+        _txBeforeSelection = null;
+        _selectionTxLabel = null;
+
+        if (!_recordSelectionUndo || beforeSel == null) return;
+
+        int[] afterSel = SnapshotSelectionSorted();
+        if (SelectionArraysEqual(beforeSel, afterSel)) return;
+
+        var step = new EditHistoryStep
+        {
+            Label = label,
+            ChangedVertices = Array.Empty<int>(),
+            BeforeDeltas = Array.Empty<Vector3>(),
+            AfterDeltas = Array.Empty<Vector3>(),
+            HasSelectionChange = true,
+            BeforeSelection = beforeSel,
+            AfterSelection = afterSel
+        };
+        PushHistoryStep(step);
+    }
+
+    private void PushDeltaDiffStep(
+        string label,
+        Vector3[] before,
+        Vector3[] after,
+        Vector3[] beforeN = null,
+        Vector3[] afterN = null,
+        Vector3[] beforeT = null,
+        Vector3[] afterT = null)
+    {
+        if (before == null || after == null || before.Length != after.Length) return;
+
+        int vc = before.Length;
+        bool trackN = beforeN != null && afterN != null && beforeN.Length == vc && afterN.Length == vc;
+        bool trackT = beforeT != null && afterT != null && beforeT.Length == vc && afterT.Length == vc;
+
+        var changedIdx = new List<int>();
+        for (int i = 0; i < vc; i++)
+        {
+            bool diff = (after[i] - before[i]).sqrMagnitude > 1e-12f;
+            if (!diff && trackN) diff = (afterN[i] - beforeN[i]).sqrMagnitude > 1e-12f;
+            if (!diff && trackT) diff = (afterT[i] - beforeT[i]).sqrMagnitude > 1e-12f;
+            if (diff) changedIdx.Add(i);
+        }
+
+        if (changedIdx.Count == 0) return;
+
+        int n = changedIdx.Count;
+        var step = new EditHistoryStep
+        {
+            Label = string.IsNullOrEmpty(label) ? "メッシュ変形" : label,
+            ChangedVertices = changedIdx.ToArray(),
+            BeforeDeltas = new Vector3[n],
+            AfterDeltas = new Vector3[n],
+            BeforeNormalDeltas = trackN ? new Vector3[n] : null,
+            AfterNormalDeltas = trackN ? new Vector3[n] : null,
+            BeforeTangentDeltas = trackT ? new Vector3[n] : null,
+            AfterTangentDeltas = trackT ? new Vector3[n] : null
+        };
+
+        for (int k = 0; k < n; k++)
+        {
+            int vi = step.ChangedVertices[k];
+            step.BeforeDeltas[k] = before[vi];
+            step.AfterDeltas[k] = after[vi];
+            if (trackN)
+            {
+                step.BeforeNormalDeltas[k] = beforeN[vi];
+                step.AfterNormalDeltas[k] = afterN[vi];
+            }
+            if (trackT)
+            {
+                step.BeforeTangentDeltas[k] = beforeT[vi];
+                step.AfterTangentDeltas[k] = afterT[vi];
+            }
+        }
+
+        PushHistoryStep(step);
+    }
+
+    private void PushHistoryStep(EditHistoryStep step)
+    {
+        EnsureUndoProxy();
+
+        // Redo 側の枝を切り捨てる
+        int keepCount = _appliedHistoryCursor - _historyBaseCursor;
+        if (keepCount < _history.Count)
+        {
+            _history.RemoveRange(keepCount, _history.Count - keepCount);
+        }
+
+        string groupName = $"BSEdit: {step.Label}";
+        step.UndoGroupName = groupName;
+        _history.Add(step);
+
+        // 最大履歴件数を超えたら最古のエントリを削除（絶対カーソル基準をスライド）
+        while (_history.Count > MAX_UNDO_STEPS)
+        {
+            _history.RemoveAt(0);
+            _historyBaseCursor++;
+        }
+
+        int newCursor = _historyBaseCursor + _history.Count;
+
+        // 軽量な int カーソルだけを Unity ネイティブ Undo に登録（Ctrl+Z / Ctrl+Y ＆ Edit メニュー完全連動）
+        Undo.IncrementCurrentGroup();
+        Undo.SetCurrentGroupName(groupName);
+        int group = Undo.GetCurrentGroup();
+        _undoProxy.Cursor = _appliedHistoryCursor;
+        Undo.RegisterCompleteObjectUndo(_undoProxy, groupName);
+        _undoProxy.Cursor = newCursor;
+        EditorUtility.SetDirty(_undoProxy);
+        Undo.CollapseUndoOperations(group);
+
+        _appliedHistoryCursor = newCursor;
+        _canUseNativeRedo = false;
+        Repaint();
+    }
+
+    private void ApplyHistoryStep(EditHistoryStep step, bool isRedo)
+    {
+        if (step == null) return;
+
+        if (_localDeltas != null && step.ChangedVertices != null && step.ChangedVertices.Length > 0)
+        {
+            Vector3[] srcD = isRedo ? step.AfterDeltas : step.BeforeDeltas;
+            Vector3[] srcN = isRedo ? step.AfterNormalDeltas : step.BeforeNormalDeltas;
+            Vector3[] srcT = isRedo ? step.AfterTangentDeltas : step.BeforeTangentDeltas;
+
+            int vc = _localDeltas.Length;
+            bool applyN = srcN != null && _loadedSourceNormalDeltas != null && _loadedSourceNormalDeltas.Length == vc;
+            bool applyT = srcT != null && _loadedSourceTangentDeltas != null && _loadedSourceTangentDeltas.Length == vc;
+
+            for (int k = 0; k < step.ChangedVertices.Length; k++)
+            {
+                int vi = step.ChangedVertices[k];
+                if (vi < 0 || vi >= vc) continue;
+                _localDeltas[vi] = srcD[k];
+                if (applyN) _loadedSourceNormalDeltas[vi] = srcN[k];
+                if (applyT) _loadedSourceTangentDeltas[vi] = srcT[k];
+            }
+        }
+
+        if (step.HasSelectionChange)
+        {
+            int[] targetSel = isRedo ? step.AfterSelection : step.BeforeSelection;
+            _selectedClusters.Clear();
+            int maxClusters = _topology != null ? _topology.ClusterCount : int.MaxValue;
+            if (targetSel != null)
+            {
+                for (int i = 0; i < targetSel.Length; i++)
+                {
+                    int c = targetSel[i];
+                    if (c >= 0 && c < maxClusters)
+                        _selectedClusters.Add(c);
+                }
+            }
+            SyncSelectionToStorage();
+        }
+    }
+
+    public void PerformToolUndo()
+    {
+        if (!CanUndo) return;
+
+        if (_liveConformActive)
+        {
+            DeactivateLiveConform(restoreBase: true);
+        }
+        CancelActiveInteractions();
+
+        string expectedGroup = _history[_appliedHistoryCursor - _historyBaseCursor - 1].UndoGroupName;
+        if (_undoProxy != null && Undo.GetCurrentGroupName() == expectedGroup)
+        {
+            Undo.PerformUndo();
+            return;
+        }
+
+        // Unity スタック最上位が別操作（例: シーンオブジェクト移動）の場合はツール履歴を直接1段戻す
+        _appliedHistoryCursor--;
+        ApplyHistoryStep(_history[_appliedHistoryCursor - _historyBaseCursor], isRedo: false);
+        if (_undoProxy != null) _undoProxy.Cursor = _appliedHistoryCursor;
+        _canUseNativeRedo = false;
+
+        RefreshAfterHistoryStep();
+    }
+
+    public void PerformToolRedo()
+    {
+        if (!CanRedo) return;
+
+        if (_liveConformActive)
+        {
+            DeactivateLiveConform(restoreBase: true);
+        }
+        CancelActiveInteractions();
+
+        if (_canUseNativeRedo && _undoProxy != null)
+        {
+            int prevCursor = _appliedHistoryCursor;
+            Undo.PerformRedo();
+            if (_appliedHistoryCursor != prevCursor)
+                return;
+        }
+
+        ApplyHistoryStep(_history[_appliedHistoryCursor - _historyBaseCursor], isRedo: true);
+        _appliedHistoryCursor++;
+        if (_undoProxy != null) _undoProxy.Cursor = _appliedHistoryCursor;
+        _canUseNativeRedo = false;
+
+        RefreshAfterHistoryStep();
+    }
+
+    private void RefreshAfterHistoryStep()
+    {
+        SetUnsavedEdits(HasAnyDeltas());
+        if (_editModeActive && _activeSMR != null && _originalSharedMesh != null && _isMeshReadable && !_isTargetPersistentAsset)
+        {
+            ApplyPreviewMesh();
+        }
+        Repaint();
+        SceneView.RepaintAll();
+    }
+
+    private int[] SnapshotSelectionSorted()
+    {
+        if (_selectedClusters.Count == 0) return Array.Empty<int>();
+        var arr = new int[_selectedClusters.Count];
+        _selectedClusters.CopyTo(arr);
+        Array.Sort(arr);
+        return arr;
+    }
+
+    private static bool SelectionArraysEqual(int[] a, int[] b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a == null || b == null || a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (a[i] != b[i]) return false;
+        }
+        return true;
     }
 
     private void OnUndoRedo()
@@ -473,6 +972,48 @@ public class BlendshapeMeshEditor : EditorWindow
         if (!_editModeActive && !_previewApplied && _activeSMR != null && _activeSMR.sharedMesh != _originalSharedMesh)
         {
             RebuildContext(preserveDeltas: false);
+            Repaint();
+            SceneView.RepaintAll();
+            return;
+        }
+
+        // スパース履歴ブリッジのカーソル同期
+        if (_undoProxy != null && _history.Count > 0)
+        {
+            int minCursor = _historyBaseCursor;
+            int maxCursor = _historyBaseCursor + _history.Count;
+            int targetCursor = Mathf.Clamp(_undoProxy.Cursor, minCursor, maxCursor);
+
+            if (targetCursor != _appliedHistoryCursor)
+            {
+                if (_liveConformActive)
+                {
+                    DeactivateLiveConform(restoreBase: true);
+                }
+
+                bool steppedBackward = targetCursor < _appliedHistoryCursor;
+                while (_appliedHistoryCursor > targetCursor)
+                {
+                    _appliedHistoryCursor--;
+                    ApplyHistoryStep(_history[_appliedHistoryCursor - _historyBaseCursor], isRedo: false);
+                }
+                while (_appliedHistoryCursor < targetCursor)
+                {
+                    ApplyHistoryStep(_history[_appliedHistoryCursor - _historyBaseCursor], isRedo: true);
+                    _appliedHistoryCursor++;
+                }
+
+                _canUseNativeRedo = steppedBackward && CanRedo;
+                RefreshAfterHistoryStep();
+                return;
+            }
+        }
+
+        // Live Conform 中に相手オブジェクトの移動が Undo された場合は即座に再計算して追従
+        if (_liveConformActive && _editModeActive)
+        {
+            _lastColliderSignature = 0;
+            UpdateLiveConformIfNeeded(force: true);
             Repaint();
             SceneView.RepaintAll();
             return;
@@ -489,7 +1030,8 @@ public class BlendshapeMeshEditor : EditorWindow
 
         if (_editModeActive && _activeSMR != null && _originalSharedMesh != null && _isMeshReadable && !_isTargetPersistentAsset)
         {
-            HideUnityTools();
+            if (!(_liveConformActive && _conformManipulateTarget))
+                HideUnityTools();
             ApplyPreviewMesh();
         }
         else if (!_editModeActive && _previewApplied)
@@ -565,11 +1107,28 @@ public class BlendshapeMeshEditor : EditorWindow
 
     private void CancelActiveInteractions()
     {
-        if (_isManipulatingGizmo || _isBrushDragging || _isBoxSelecting || _isCircleSelecting)
+        bool wasMidDeform = _isManipulatingGizmo || _isBrushDragging;
+        if (wasMidDeform || _isBoxSelecting || _isCircleSelecting)
         {
             if (GUIUtility.hotControl != 0)
                 GUIUtility.hotControl = 0;
         }
+
+        if (wasMidDeform && _hasActiveDeformTx)
+        {
+            CancelDeformTransaction();
+        }
+        else
+        {
+            _hasActiveDeformTx = false;
+            _txBeforeDeltas = null;
+            _txBeforeNormalDeltas = null;
+            _txBeforeTangentDeltas = null;
+        }
+
+        _hasActiveSelectionTx = false;
+        _txBeforeSelection = null;
+
         _isManipulatingGizmo = false;
         _dragInitialDeltas = null;
         _dragStartClusterWorldPositions = null;
@@ -641,10 +1200,15 @@ public class BlendshapeMeshEditor : EditorWindow
 
     private void RebuildContext(bool preserveDeltas)
     {
+        DeactivateLiveConform(restoreBase: false);
         CancelActiveInteractions();
         StopPreviewAndRestore();
         _skinning?.Dispose();
         _skinning = null;
+        if (!preserveDeltas)
+        {
+            ClearUndoHistory();
+        }
 
         _cachedBaseVertices = null;
         _cachedBaseNormals = null;
@@ -912,6 +1476,10 @@ public class BlendshapeMeshEditor : EditorWindow
 
     private void ExitEditMode()
     {
+        if (_liveConformActive)
+        {
+            CommitLiveConform();
+        }
         CancelActiveInteractions();
         _editModeActive = false;
         StopPreviewAndRestore();
@@ -1179,8 +1747,9 @@ public class BlendshapeMeshEditor : EditorWindow
     private void OnGUI()
     {
         // 外部で対象 SMR が破棄された場合にプレビュー・ツール状態を安全に後片付け
-        if (_activeSMR == null && (_previewApplied || _didHideUnityTools || _editModeActive))
+        if (_activeSMR == null && (_previewApplied || _didHideUnityTools || _editModeActive || _liveConformActive))
         {
+            DeactivateLiveConform(restoreBase: false);
             _editModeActive = false;
             StopPreviewAndRestore();
             SetUnsavedEdits(false);
@@ -1191,6 +1760,8 @@ public class BlendshapeMeshEditor : EditorWindow
         DrawHeader();
         EditorGUILayout.Space(4f);
 
+        bool canEdit = _activeSMR != null && _activeSMR.sharedMesh != null && _isMeshReadable && !_isTargetPersistentAsset && _topology != null;
+
         // 編集中 / 未保存バナー
         if (_editModeActive || (_hasUnsavedEdits && HasAnyDeltas()))
         {
@@ -1198,10 +1769,16 @@ public class BlendshapeMeshEditor : EditorWindow
             EditorGUILayout.Space(4f);
         }
 
+        // Undo / Redo ツールバー（常にアクセス可能）
+        if (canEdit)
+        {
+            DrawUndoToolbar();
+            EditorGUILayout.Space(4f);
+        }
+
         DrawTargetAndBaseSection();
         EditorGUILayout.Space(6f);
 
-        bool canEdit = _activeSMR != null && _activeSMR.sharedMesh != null && _isMeshReadable && !_isTargetPersistentAsset && _topology != null;
         using (new EditorGUI.DisabledScope(!canEdit))
         {
             DrawEditModeControlsSection();
@@ -1211,6 +1788,9 @@ public class BlendshapeMeshEditor : EditorWindow
             EditorGUILayout.Space(6f);
 
             DrawQuickDeformSection();
+            EditorGUILayout.Space(6f);
+
+            DrawConformSection();
             EditorGUILayout.Space(6f);
 
             DrawSaveSection();
@@ -1237,7 +1817,11 @@ public class BlendshapeMeshEditor : EditorWindow
     private void DrawStatusBanner()
     {
         bool unsaved = _hasUnsavedEdits && HasAnyDeltas();
-        if (_editModeActive && unsaved)
+        if (_liveConformActive)
+        {
+            EditorGUILayout.HelpBox($"リアルタイム片面めり込み連動中（接触クラスタ: {_lastConformAffectedCount:N0} 個）— 相手メッシュを動かして形を調整し、「確定」または「キャンセル」を押してください。", MessageType.Warning);
+        }
+        else if (_editModeActive && unsaved)
         {
             EditorGUILayout.HelpBox("SceneView 編集中（未保存の変形あり）— 完了したら下の「.mesh 保存」を実行してください。", MessageType.Warning);
         }
@@ -1248,6 +1832,45 @@ public class BlendshapeMeshEditor : EditorWindow
         else if (unsaved)
         {
             EditorGUILayout.HelpBox("未保存の変形デルタがメモリ上に保持されています。編集モードを再開するか、そのまま .mesh 保存できます。", MessageType.Warning);
+        }
+    }
+
+    private void DrawUndoToolbar()
+    {
+        using (new EditorGUILayout.VerticalScope("box"))
+        {
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                using (new EditorGUI.DisabledScope(!CanUndo))
+                {
+                    string undoCaption = CanUndo ? $"↩ 元に戻す ({NextUndoLabel})" : "↩ 元に戻す (Ctrl+Z)";
+                    var undoContent = new GUIContent(undoCaption, $"ショートカット: Ctrl+Z / Edit > Undo\n戻せる履歴: {UndoStepsAvailable} 件");
+                    if (GUILayout.Button(undoContent, EditorStyles.miniButtonLeft, GUILayout.Height(22f)))
+                    {
+                        PerformToolUndo();
+                    }
+                }
+
+                using (new EditorGUI.DisabledScope(!CanRedo))
+                {
+                    string redoCaption = CanRedo ? $"↪ やり直す ({NextRedoLabel})" : "↪ やり直す (Ctrl+Y)";
+                    var redoContent = new GUIContent(redoCaption, $"ショートカット: Ctrl+Y / Edit > Redo\nやり直せる履歴: {RedoStepsAvailable} 件");
+                    if (GUILayout.Button(redoContent, EditorStyles.miniButtonRight, GUILayout.Height(22f)))
+                    {
+                        PerformToolRedo();
+                    }
+                }
+            }
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                EditorGUILayout.LabelField($"Undo 履歴: {UndoStepsAvailable} / {_history.Count}（最大 {MAX_UNDO_STEPS}）", EditorStyles.miniLabel);
+                GUILayout.FlexibleSpace();
+                _recordSelectionUndo = EditorGUILayout.ToggleLeft(
+                    new GUIContent("選択も履歴に含める", "ON: 頂点選択の変更も Ctrl+Z の履歴に含めます。OFF: 変形操作のみを履歴に記録します（推奨）。"),
+                    _recordSelectionUndo,
+                    GUILayout.Width(138f));
+            }
         }
     }
 
@@ -1599,9 +2222,180 @@ public class BlendshapeMeshEditor : EditorWindow
         }
     }
 
+    private void DrawConformSection()
+    {
+        _foldConform = EditorGUILayout.Foldout(_foldConform, "⑤ ターゲットメッシュ片面めり込み変形（押し当て / 貫通防止）", true, EditorStyles.foldoutHeader);
+        if (!_foldConform) return;
+
+        using (new EditorGUILayout.VerticalScope("box"))
+        {
+            EditorGUILayout.LabelField("相手メッシュが片面からめり込んだ領域を、その表面形状通りに自動変形します。", SubHeaderStyle);
+            EditorGUILayout.Space(2f);
+
+            // 相手オブジェクト指定
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                EditorGUI.BeginChangeCheck();
+                var nextGo = (GameObject)EditorGUILayout.ObjectField("相手メッシュ (Collider)", _conformTargetGo, typeof(GameObject), true);
+                if (EditorGUI.EndChangeCheck())
+                {
+                    SetConformTarget(nextGo);
+                }
+
+                using (new EditorGUI.DisabledScope(Selection.activeGameObject == null))
+                {
+                    if (GUILayout.Button("選択中をセット", EditorStyles.miniButton, GUILayout.Width(92f)))
+                    {
+                        SetConformTarget(Selection.activeGameObject);
+                    }
+                }
+            }
+
+            // 相手 Renderer 選択（複数ある場合）
+            if (_conformCandidateRenderers.Count > 1)
+            {
+                int currentIdx = Mathf.Max(0, _conformCandidateRenderers.IndexOf(_conformTargetRenderer));
+                EditorGUI.BeginChangeCheck();
+                int nextIdx = EditorGUILayout.Popup("相手 Renderer", currentIdx, _conformCandidateNames);
+                if (EditorGUI.EndChangeCheck() && nextIdx >= 0 && nextIdx < _conformCandidateRenderers.Count)
+                {
+                    SetConformRenderer(_conformCandidateRenderers[nextIdx]);
+                }
+            }
+            else if (_conformTargetRenderer != null)
+            {
+                using (new EditorGUI.DisabledScope(true))
+                {
+                    EditorGUILayout.ObjectField("相手 Renderer", _conformTargetRenderer, typeof(Renderer), true);
+                }
+            }
+
+            bool targetValid = ValidateConformTarget(out _conformValidationError);
+            if (_conformTargetGo != null && !targetValid && !string.IsNullOrEmpty(_conformValidationError))
+            {
+                EditorGUILayout.HelpBox(_conformValidationError, MessageType.Error);
+            }
+
+            EditorGUILayout.Space(2f);
+
+            EditorGUI.BeginChangeCheck();
+
+            _conformDirectionMode = (ConformDirectionMode)EditorGUILayout.Popup(
+                "めり込み方向（片面）",
+                (int)_conformDirectionMode,
+                new[]
+                {
+                    "表側からめり込み → 凹ませる（食い込み・押し当て）",
+                    "裏側から突き抜け → 押し出す（貫通防止・フィット）"
+                });
+
+            _conformProjectionMode = (ConformProjectionMode)EditorGUILayout.Popup(
+                "投影方式",
+                (int)_conformProjectionMode,
+                new[]
+                {
+                    "片面レイ投影（標準・深いめり込み/片面メッシュ対応）",
+                    "最近接表面（閉メッシュ・回り込み対応）"
+                });
+
+            _conformMaxDepth = EditorGUILayout.Slider(
+                new GUIContent("最大めり込み深度 (m)", "この距離を超えて奥にある面は無視します（反対側の体や裏側への誤反応を防止）。"),
+                _conformMaxDepth, 0.005f, 0.50f);
+
+            _conformSurfaceOffset = EditorGUILayout.Slider(
+                new GUIContent("表面オフセット (m)", "相手メッシュ表面からの隙間マージン（+値でわずかに浮かせて Z ファイト・貫通を防止）。"),
+                _conformSurfaceOffset, -0.02f, 0.05f);
+
+            _conformStrength = EditorGUILayout.Slider(
+                new GUIContent("変形強度", "1.0 で完全に相手メッシュの形状に一致させます。"),
+                _conformStrength, 0.05f, 1.0f);
+
+            _conformFalloffRadius = EditorGUILayout.Slider(
+                new GUIContent("境界なじませ半径 (m)", "めり込み境界の周辺頂点をメッシュ接続に沿って滑らかに追従させます（0 で境界のみ変形）。"),
+                _conformFalloffRadius, 0f, 0.15f);
+
+            _conformSmoothIterations = EditorGUILayout.IntSlider(
+                new GUIContent("境界スムーズ回数", "めり込み境界の折れを滑らかに均す回数（接触内部の形は維持されます）。"),
+                _conformSmoothIterations, 0, 5);
+
+            _conformSelectedOnly = EditorGUILayout.Toggle(
+                new GUIContent("選択クラスタのみに限定", "ON: 選択中の頂点（未選択時は全体）のみめり込み判定を行います。"),
+                _conformSelectedOnly);
+
+            _conformFlipColliderNormal = EditorGUILayout.Toggle(
+                new GUIContent("相手メッシュの法線を反転", "片面メッシュ（Plane/板ポリ等）の表裏が逆向きの場合に ON にします。"),
+                _conformFlipColliderNormal);
+
+            if (EditorGUI.EndChangeCheck() && _liveConformActive)
+            {
+                _conformParamsDirty = true;
+                UpdateLiveConformIfNeeded(force: true);
+            }
+
+            string mirrorNote = _xMirror ? "X軸ミラー: ON（左右対称に変形されます）" : "X軸ミラー: OFF（接触側のみ変形）";
+            EditorGUILayout.LabelField(mirrorNote, EditorStyles.miniLabel);
+
+            EditorGUILayout.Space(4f);
+
+            using (new EditorGUI.DisabledScope(!targetValid))
+            {
+                if (!_liveConformActive)
+                {
+                    Color prevBg = GUI.backgroundColor;
+                    GUI.backgroundColor = new Color(0.45f, 0.9f, 0.7f, 1f);
+                    if (GUILayout.Button("▶ リアルタイム連動を開始（相手を動かしながら変形）", GUILayout.Height(28f)))
+                    {
+                        StartLiveConform();
+                    }
+                    GUI.backgroundColor = prevBg;
+
+                    EditorGUILayout.Space(2f);
+                    if (GUILayout.Button("✦ 現在の位置で 1 回適用（Undo 対応）", GUILayout.Height(24f)))
+                    {
+                        ApplyOneSidedConformOnce();
+                    }
+                }
+                else
+                {
+                    EditorGUILayout.HelpBox(
+                        $"リアルタイム連動中（接触クラスタ: {_lastConformAffectedCount:N0} 個）\nSceneView で相手メッシュを移動・回転・スケールするとリアルタイムに形通りに変形します。",
+                        MessageType.Info);
+
+                    EditorGUI.BeginChangeCheck();
+                    _conformManipulateTarget = GUILayout.Toggle(
+                        _conformManipulateTarget,
+                        _conformManipulateTarget ? "🎯 相手メッシュ移動モード: ON（SceneView で W/E/R 操作可）" : "🎯 相手メッシュ移動モード: OFF（クリックで切替）",
+                        GUI.skin.button,
+                        GUILayout.Height(24f));
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        ApplyTargetManipulationState();
+                    }
+
+                    EditorGUILayout.Space(2f);
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        Color prevBg = GUI.backgroundColor;
+                        GUI.backgroundColor = new Color(0.4f, 0.95f, 0.55f, 1f);
+                        if (GUILayout.Button("✓ 現在の変形を確定（Undo 登録）", GUILayout.Height(26f)))
+                        {
+                            CommitLiveConform();
+                        }
+                        GUI.backgroundColor = new Color(1f, 0.65f, 0.6f, 1f);
+                        if (GUILayout.Button("✕ キャンセル", GUILayout.Height(26f), GUILayout.Width(100f)))
+                        {
+                            DeactivateLiveConform(restoreBase: true);
+                        }
+                        GUI.backgroundColor = prevBg;
+                    }
+                }
+            }
+        }
+    }
+
     private void DrawSaveSection()
     {
-        _foldSave = EditorGUILayout.Foldout(_foldSave, "⑤ プレビューウェイト確認 ＆ .mesh 保存", true, EditorStyles.foldoutHeader);
+        _foldSave = EditorGUILayout.Foldout(_foldSave, "⑥ プレビューウェイト確認 ＆ .mesh 保存", true, EditorStyles.foldoutHeader);
         if (!_foldSave) return;
 
         using (new EditorGUILayout.VerticalScope("box"))
@@ -1727,14 +2521,28 @@ public class BlendshapeMeshEditor : EditorWindow
 
         try
         {
+            bool manipulatingConformTarget = _liveConformActive && _conformManipulateTarget;
+
             // Unity 標準のクリック選択・ドラッグ枠と競合しないようパッシブデフォルトコントロールを登録
+            // （ただしリアルタイムめり込み連動中の「相手メッシュ移動モード」時は Unity 標準ギズモ操作を許可）
             int passiveControlId = GUIUtility.GetControlID(FocusType.Passive);
             if (e.type == EventType.Layout)
             {
-                HandleUtility.AddDefaultControl(passiveControlId);
+                if (!manipulatingConformTarget)
+                {
+                    HandleUtility.AddDefaultControl(passiveControlId);
+                }
+
                 if (!_isManipulatingGizmo && !_isBrushDragging)
                 {
-                    _skinning.RefreshIfTransformChanged();
+                    if (_liveConformActive)
+                    {
+                        UpdateLiveConformIfNeeded(force: _conformParamsDirty);
+                    }
+                    else
+                    {
+                        _skinning.RefreshIfTransformChanged();
+                    }
                 }
             }
 
@@ -1742,9 +2550,9 @@ public class BlendshapeMeshEditor : EditorWindow
             DrawSceneHUD();
             if (!_editModeActive) return;
 
-            // Escape で進行中の選択・ブラシドラッグを安全にキャンセル
+            // Escape で進行中の選択・ブラシ・ギズモドラッグを安全にキャンセル（変形中ならドラッグ前状態へ戻す）
             if (e.type == EventType.KeyDown && e.keyCode == KeyCode.Escape &&
-                (_isBoxSelecting || _isCircleSelecting || _isBrushDragging))
+                (_isBoxSelecting || _isCircleSelecting || _isBrushDragging || _isManipulatingGizmo))
             {
                 CancelActiveInteractions();
                 e.Use();
@@ -1752,23 +2560,26 @@ public class BlendshapeMeshEditor : EditorWindow
                 return;
             }
 
-            // 2. キーボードショートカット処理
-            HandleShortcuts(e);
-
-            // HUD 上ではメッシュ選択・ホバー・ブラシが貫通しないようにする
-            bool overHud = _lastHudRect.Contains(e.mousePosition);
-            bool hasActiveDrag = _isManipulatingGizmo || _isBrushDragging || _isBoxSelecting || _isCircleSelecting;
-
-            // 3. ホバー判定 & レイキャスト
-            if (!overHud || hasActiveDrag)
+            if (!manipulatingConformTarget)
             {
-                UpdateHoverState(e);
-            }
+                // 2. キーボードショートカット処理
+                HandleShortcuts(e);
 
-            // 4. マウス操作処理（ギズモ / ブラシ / 選択）
-            if (!overHud || hasActiveDrag)
-            {
-                HandleMouseInteraction(e);
+                // HUD 上ではメッシュ選択・ホバー・ブラシが貫通しないようにする
+                bool overHud = _lastHudRect.Contains(e.mousePosition);
+                bool hasActiveDrag = _isManipulatingGizmo || _isBrushDragging || _isBoxSelecting || _isCircleSelecting;
+
+                // 3. ホバー判定 & レイキャスト
+                if (!overHud || hasActiveDrag)
+                {
+                    UpdateHoverState(e);
+                }
+
+                // 4. マウス操作処理（ギズモ / ブラシ / 選択）
+                if (!overHud || hasActiveDrag)
+                {
+                    HandleMouseInteraction(e);
+                }
             }
 
             // 5. GL オーバーレイ描画
@@ -1789,21 +2600,78 @@ public class BlendshapeMeshEditor : EditorWindow
     {
         Handles.BeginGUI();
         bool unsaved = _hasUnsavedEdits && HasAnyDeltas();
-        float hudHeight = 116f;
-        _lastHudRect = new Rect(12f, 12f, 360f, hudHeight);
-        EditorGUI.DrawRect(_lastHudRect, new Color(0.12f, 0.12f, 0.12f, 0.90f));
-        Color accentColor = unsaved ? new Color(1.0f, 0.72f, 0.2f, 1f) : new Color(0.25f, 0.85f, 1f, 1f);
+        float hudHeight = _liveConformActive ? 142f : 122f;
+        _lastHudRect = new Rect(12f, 12f, 384f, hudHeight);
+        EditorGUI.DrawRect(_lastHudRect, new Color(0.12f, 0.12f, 0.12f, 0.92f));
+        Color accentColor = _liveConformActive
+            ? new Color(0.35f, 0.95f, 0.65f, 1f)
+            : (unsaved ? new Color(1.0f, 0.72f, 0.2f, 1f) : new Color(0.25f, 0.85f, 1f, 1f));
         EditorGUI.DrawRect(new Rect(_lastHudRect.x, _lastHudRect.y, 4f, _lastHudRect.height), accentColor);
 
         GUILayout.BeginArea(new Rect(_lastHudRect.x + 8f, _lastHudRect.y + 6f, _lastHudRect.width - 14f, _lastHudRect.height - 10f));
         using (new EditorGUILayout.HorizontalScope())
         {
-            string title = unsaved ? "🛠️ Blendshape Mesh Editor [編集中・未保存*]" : "🛠️ Blendshape Mesh Editor [編集中]";
+            string title = _liveConformActive
+                ? "🎯 片面めり込み連動中"
+                : (unsaved ? "🛠️ Blendshape Mesh Editor [編集中・未保存*]" : "🛠️ Blendshape Mesh Editor [編集中]");
             GUILayout.Label(title, EditorStyles.boldLabel);
             GUILayout.FlexibleSpace();
-            if (GUILayout.Button("編集終了", EditorStyles.miniButton, GUILayout.Width(60f)))
+
+            using (new EditorGUI.DisabledScope(!CanUndo))
+            {
+                if (GUILayout.Button(new GUIContent("↩", CanUndo ? $"元に戻す: {NextUndoLabel} (Ctrl+Z)" : "元に戻す (Ctrl+Z)"), EditorStyles.miniButtonLeft, GUILayout.Width(24f)))
+                {
+                    PerformToolUndo();
+                }
+            }
+            using (new EditorGUI.DisabledScope(!CanRedo))
+            {
+                if (GUILayout.Button(new GUIContent("↪", CanRedo ? $"やり直す: {NextRedoLabel} (Ctrl+Y)" : "やり直す (Ctrl+Y)"), EditorStyles.miniButtonRight, GUILayout.Width(24f)))
+                {
+                    PerformToolRedo();
+                }
+            }
+
+            GUILayout.Space(4f);
+            if (GUILayout.Button("編集終了", EditorStyles.miniButton, GUILayout.Width(58f)))
             {
                 ExitEditMode();
+            }
+        }
+
+        if (_liveConformActive)
+        {
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                string colName = _conformTargetRenderer != null ? _conformTargetRenderer.gameObject.name : "(なし)";
+                GUILayout.Label($"相手: {colName} | 接触: {_lastConformAffectedCount:N0} クラスタ", EditorStyles.miniLabel);
+            }
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                EditorGUI.BeginChangeCheck();
+                _conformManipulateTarget = GUILayout.Toggle(
+                    _conformManipulateTarget,
+                    _conformManipulateTarget ? "相手移動: ON" : "相手移動: OFF",
+                    EditorStyles.miniButton,
+                    GUILayout.Width(96f));
+                if (EditorGUI.EndChangeCheck())
+                {
+                    ApplyTargetManipulationState();
+                }
+
+                GUILayout.FlexibleSpace();
+                Color prevBg = GUI.backgroundColor;
+                GUI.backgroundColor = new Color(0.4f, 0.95f, 0.55f, 1f);
+                if (GUILayout.Button("✓ 変形を確定", EditorStyles.miniButton, GUILayout.Width(90f)))
+                {
+                    CommitLiveConform();
+                }
+                GUI.backgroundColor = new Color(1f, 0.65f, 0.6f, 1f);
+                if (GUILayout.Button("✕ キャンセル", EditorStyles.miniButton, GUILayout.Width(82f)))
+                {
+                    DeactivateLiveConform(restoreBase: true);
+                }
+                GUI.backgroundColor = prevBg;
             }
         }
 
@@ -1836,6 +2704,7 @@ public class BlendshapeMeshEditor : EditorWindow
             _xMirror = GUILayout.Toggle(_xMirror, "X: ミラー", EditorStyles.miniButton, GUILayout.Width(66f));
             if (EditorGUI.EndChangeCheck())
             {
+                if (_liveConformActive) UpdateLiveConformIfNeeded(force: true);
                 Repaint();
                 SceneView.RepaintAll();
             }
@@ -1843,12 +2712,14 @@ public class BlendshapeMeshEditor : EditorWindow
 
         using (new EditorGUILayout.HorizontalScope())
         {
-            string hint = IsBrushTool(_transformTool)
-                ? (_transformTool == TransformTool.PushPullBrush ? "左ドラッグ: 押出  Ctrl+ドラッグ: へこませ" : "左ドラッグ: ブラシ変形  [ / ]: 半径")
-                : "左クリック: 選択/変形  Shift: 追加  Ctrl: 解除";
+            string hint = _liveConformActive
+                ? "相手メッシュを W/E/R で動かしてめり込ませてください"
+                : (IsBrushTool(_transformTool)
+                    ? (_transformTool == TransformTool.PushPullBrush ? "左ドラッグ: 押出  Ctrl+ドラッグ: へこませ" : "左ドラッグ: ブラシ変形  [ / ]: 半径")
+                    : "左クリック: 選択/変形  Shift: 追加  Ctrl: 解除");
             GUILayout.Label(hint, EditorStyles.miniLabel);
             GUILayout.FlexibleSpace();
-            if (_selectedClusters.Count > 0 && GUILayout.Button("選択解除", EditorStyles.miniButton, GUILayout.Width(58f)))
+            if (!_liveConformActive && _selectedClusters.Count > 0 && GUILayout.Button("選択解除", EditorStyles.miniButton, GUILayout.Width(58f)))
             {
                 ClearSelection();
             }
@@ -2112,7 +2983,10 @@ public class BlendshapeMeshEditor : EditorWindow
         {
             if (!_isManipulatingGizmo)
             {
-                Undo.RecordObject(this, "Deform Mesh with Gizmo");
+                string gizmoLabel = _transformTool == TransformTool.GizmoMove
+                    ? "ギズモ移動"
+                    : (_transformTool == TransformTool.GizmoRotate ? "ギズモ回転" : "ギズモ拡縮");
+                BeginDeformTransaction(gizmoLabel);
                 _dragInitialDeltas = (Vector3[])_localDeltas.Clone();
                 _dragStartClusterWorldPositions = _skinning.SnapshotClusterWorldPositions();
                 _dragStartWorldPos = handlePos;
@@ -2159,6 +3033,7 @@ public class BlendshapeMeshEditor : EditorWindow
             _dragInitialDeltas = null;
             _dragStartClusterWorldPositions = null;
             _dragProportionalWeights = null;
+            CommitDeformTransaction();
             if (!_livePreview) ApplyPreviewMesh();
             Repaint();
             SceneView.RepaintAll();
@@ -2180,7 +3055,10 @@ public class BlendshapeMeshEditor : EditorWindow
                 _isBrushDragging = true;
                 _brushDragStartPoint = hitPoint;
                 _brushCurrentPoint = hitPoint;
-                Undo.RecordObject(this, "Brush Mesh Deform");
+                string brushLabel = _transformTool == TransformTool.GrabBrush
+                    ? "グラブブラシ"
+                    : (_transformTool == TransformTool.PushPullBrush ? "法線押出ブラシ" : "スムーズブラシ");
+                BeginDeformTransaction(brushLabel);
                 _dragInitialDeltas = (Vector3[])_localDeltas.Clone();
 
                 if (_transformTool == TransformTool.GrabBrush)
@@ -2252,6 +3130,7 @@ public class BlendshapeMeshEditor : EditorWindow
             _isBrushDragging = false;
             _dragInitialDeltas = null;
             _grabBrushWeights = null;
+            CommitDeformTransaction();
             if (!_livePreview) ApplyPreviewMesh();
             Repaint();
             SceneView.RepaintAll();
@@ -2386,7 +3265,7 @@ public class BlendshapeMeshEditor : EditorWindow
         {
             if (e.type == EventType.MouseDown && e.button == 0 && !e.alt)
             {
-                Undo.RecordObject(this, "Circle Select Mesh");
+                BeginSelectionTransaction("サークル選択");
                 _isCircleSelecting = true;
                 GUIUtility.hotControl = controlId;
                 ApplyCircleSelection(e.mousePosition, !e.control);
@@ -2401,6 +3280,7 @@ public class BlendshapeMeshEditor : EditorWindow
             {
                 GUIUtility.hotControl = 0;
                 _isCircleSelecting = false;
+                CommitSelectionTransaction();
                 e.Use();
             }
         }
@@ -2409,7 +3289,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void ApplyElementSelection(int clusterId, int triangleId, Vector3 hitPoint, bool addMode, bool removeMode)
     {
         if (_topology == null) return;
-        Undo.RecordObject(this, "Select Mesh Element");
+        BeginSelectionTransaction("要素選択");
 
         if (!addMode && !removeMode)
         {
@@ -2473,6 +3353,7 @@ public class BlendshapeMeshEditor : EditorWindow
         }
 
         SyncSelectionToStorage();
+        CommitSelectionTransaction();
         SceneView.RepaintAll();
         Repaint();
     }
@@ -2480,7 +3361,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void ApplyBoxSelection(Rect screenRect, bool addMode, bool removeMode)
     {
         if (_topology == null || _skinning == null) return;
-        Undo.RecordObject(this, "Box Select Mesh");
+        BeginSelectionTransaction("矩形選択");
 
         if (!addMode && !removeMode)
         {
@@ -2513,6 +3394,7 @@ public class BlendshapeMeshEditor : EditorWindow
         }
 
         SyncSelectionToStorage();
+        CommitSelectionTransaction();
         SceneView.RepaintAll();
         Repaint();
     }
@@ -2896,7 +3778,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void PushSelectedAlongNormals(float amount)
     {
         if (_selectedClusters.Count == 0 || _skinning == null || _topology == null) return;
-        Undo.RecordObject(this, "Push Along Normals");
+        BeginDeformTransaction(amount >= 0f ? "法線膨張" : "法線収縮");
 
         var moves = new Dictionary<int, (Vector3 rawWorldMove, float weight)>(_selectedClusters.Count);
         foreach (int c in _selectedClusters)
@@ -2906,6 +3788,7 @@ public class BlendshapeMeshEditor : EditorWindow
         }
 
         ApplyClusterWorldMovesWithMirror(moves);
+        CommitDeformTransaction();
         SetUnsavedEdits(true);
         ApplyPreviewMesh();
     }
@@ -2913,7 +3796,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void SmoothSelectedDeltas(float strength)
     {
         if (_selectedClusters.Count == 0 || _topology == null || _localDeltas == null) return;
-        Undo.RecordObject(this, "Smooth Deltas");
+        BeginDeformTransaction("スムーズ化");
 
         var newDeltas = (Vector3[])_localDeltas.Clone();
         var targets = new HashSet<int>(_selectedClusters);
@@ -2950,6 +3833,7 @@ public class BlendshapeMeshEditor : EditorWindow
         }
 
         _localDeltas = newDeltas;
+        CommitDeformTransaction();
         SetUnsavedEdits(true);
         ApplyPreviewMesh();
     }
@@ -2957,7 +3841,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void ResetSelectedDeltas()
     {
         if (_selectedClusters.Count == 0 || _localDeltas == null || _topology == null) return;
-        Undo.RecordObject(this, "Reset Selected Deltas");
+        BeginDeformTransaction("選択頂点リセット", captureNormalTangent: true);
 
         foreach (int c in _selectedClusters)
         {
@@ -2978,6 +3862,7 @@ public class BlendshapeMeshEditor : EditorWindow
             }
         }
 
+        CommitDeformTransaction();
         SyncUnsavedState();
         ApplyPreviewMesh();
     }
@@ -2985,12 +3870,640 @@ public class BlendshapeMeshEditor : EditorWindow
     private void ResetAllDeltas(bool recordUndo = true)
     {
         if (_localDeltas == null) return;
-        if (recordUndo) Undo.RecordObject(this, "Reset All Deltas");
+        if (recordUndo) BeginDeformTransaction("全変形リセット", captureNormalTangent: true);
         Array.Clear(_localDeltas, 0, _localDeltas.Length);
         if (_loadedSourceNormalDeltas != null) Array.Clear(_loadedSourceNormalDeltas, 0, _loadedSourceNormalDeltas.Length);
         if (_loadedSourceTangentDeltas != null) Array.Clear(_loadedSourceTangentDeltas, 0, _loadedSourceTangentDeltas.Length);
+        if (recordUndo) CommitDeformTransaction();
         SetUnsavedEdits(false);
         ApplyPreviewMesh();
+    }
+
+    // ─────────────────────────────────────────────────────────
+    //  ターゲットメッシュ片面めり込み変形（One-Sided Conform）
+    // ─────────────────────────────────────────────────────────
+
+    public void SetConformTarget(GameObject go)
+    {
+        if (_liveConformActive)
+        {
+            DeactivateLiveConform(restoreBase: true);
+        }
+
+        _conformTargetGo = go;
+        RefreshConformCandidateRenderers(go, preserveSelection: false);
+        _lastColliderSignature = 0;
+        _conformParamsDirty = true;
+        Repaint();
+        SceneView.RepaintAll();
+    }
+
+    public void SetConformRenderer(Renderer r)
+    {
+        if (_liveConformActive && r != _conformTargetRenderer)
+        {
+            DeactivateLiveConform(restoreBase: true);
+        }
+
+        _conformTargetRenderer = r;
+        if (r != null && _conformTargetGo == null)
+        {
+            _conformTargetGo = r.gameObject;
+            RefreshConformCandidateRenderers(_conformTargetGo, preserveSelection: true);
+        }
+        _lastColliderSignature = 0;
+        _conformParamsDirty = true;
+        Repaint();
+        SceneView.RepaintAll();
+    }
+
+    private void RefreshConformCandidateRenderers(GameObject go, bool preserveSelection)
+    {
+        _conformCandidateRenderers.Clear();
+        if (go != null)
+        {
+            var renderers = go.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r == null) continue;
+                if (r is SkinnedMeshRenderer smr && smr.sharedMesh != null)
+                {
+                    _conformCandidateRenderers.Add(r);
+                }
+                else if (r is MeshRenderer)
+                {
+                    var mf = r.GetComponent<MeshFilter>();
+                    if (mf != null && mf.sharedMesh != null)
+                        _conformCandidateRenderers.Add(r);
+                }
+            }
+        }
+
+        _conformCandidateNames = _conformCandidateRenderers
+            .Select((r, idx) => $"{idx}: {r.gameObject.name} ({(r is SkinnedMeshRenderer ? "SMR" : "Mesh")})")
+            .ToArray();
+
+        if (!preserveSelection || _conformTargetRenderer == null || !_conformCandidateRenderers.Contains(_conformTargetRenderer))
+        {
+            Renderer preferred = null;
+            if (go != null)
+            {
+                Renderer direct = go.GetComponent<Renderer>();
+                if (direct != null && _conformCandidateRenderers.Contains(direct) && direct != _activeSMR)
+                    preferred = direct;
+            }
+            if (preferred == null)
+            {
+                preferred = _conformCandidateRenderers.FirstOrDefault(r => r != _activeSMR)
+                    ?? (_conformCandidateRenderers.Count > 0 ? _conformCandidateRenderers[0] : null);
+            }
+            _conformTargetRenderer = preferred;
+        }
+    }
+
+    private bool ValidateConformTarget(out string error)
+    {
+        error = "";
+        if (_conformTargetRenderer == null)
+        {
+            if (_conformTargetGo != null)
+                error = "指定された GameObject 内に有効な SkinnedMeshRenderer / MeshRenderer が見つかりません。";
+            return false;
+        }
+
+        if (_conformTargetRenderer == _activeSMR)
+        {
+            error = "編集対象と同じ Renderer は相手メッシュに指定できません。別のメッシュを指定してください。";
+            return false;
+        }
+
+        if (EditorUtility.IsPersistent(_conformTargetRenderer) || !_conformTargetRenderer.gameObject.scene.IsValid())
+        {
+            error = "相手メッシュにはシーン上に配置されたオブジェクトを指定してください。";
+            return false;
+        }
+
+        if (_conformTargetRenderer is SkinnedMeshRenderer smr)
+        {
+            if (smr.sharedMesh == null || smr.sharedMesh.vertexCount == 0)
+            {
+                error = "相手 SkinnedMeshRenderer の Mesh が空です。";
+                return false;
+            }
+            return true;
+        }
+
+        if (_conformTargetRenderer is MeshRenderer)
+        {
+            var mf = _conformTargetRenderer.GetComponent<MeshFilter>();
+            if (mf == null || mf.sharedMesh == null || mf.sharedMesh.vertexCount == 0)
+            {
+                error = "相手 MeshRenderer の MeshFilter / Mesh が空です。";
+                return false;
+            }
+            if (!mf.sharedMesh.isReadable)
+            {
+                error = $"相手メッシュ「{mf.sharedMesh.name}」の Read/Write Enabled が OFF です。Import Settings で Read/Write を有効にしてください。";
+                return false;
+            }
+            return true;
+        }
+
+        error = "相手メッシュには SkinnedMeshRenderer または MeshRenderer を指定してください。";
+        return false;
+    }
+
+    private void DisposeConformResources()
+    {
+        _conformBvh?.Dispose();
+        _conformBvh = null;
+        _lastColliderSignature = 0;
+        _lastConformHitClusters.Clear();
+        _lastConformAffectedCount = 0;
+    }
+
+    private void ApplyTargetManipulationState()
+    {
+        if (!_editModeActive) return;
+
+        if (_liveConformActive && _conformManipulateTarget && _conformTargetRenderer != null)
+        {
+            RestoreUnityTools();
+            Selection.activeGameObject = _conformTargetRenderer.gameObject;
+        }
+        else
+        {
+            HideUnityTools();
+        }
+        SceneView.RepaintAll();
+        Repaint();
+    }
+
+    public void StartLiveConform()
+    {
+        if (!ValidateConformTarget(out string err))
+        {
+            SetStatus(string.IsNullOrEmpty(err) ? "相手メッシュを指定してください。" : err, MessageType.Error);
+            return;
+        }
+
+        if (_activeSMR == null || _originalSharedMesh == null || _topology == null || _skinning == null || !_isMeshReadable || _isTargetPersistentAsset)
+            return;
+
+        if (!_editModeActive)
+        {
+            StartEditMode();
+            if (!_editModeActive) return;
+        }
+
+        CancelActiveInteractions();
+        _skinning.RefreshIfTransformChanged();
+        _skinning.UpdateWorldPositions();
+
+        _liveConformBaseDeltas = (Vector3[])_localDeltas.Clone();
+        _liveConformBaseClusterPos = _skinning.SnapshotClusterWorldPositions();
+        _liveConformBaseClusterNorm = _skinning.SnapshotClusterWorldNormals();
+        _liveConformActive = true;
+        _conformManipulateTarget = true;
+        _lastColliderSignature = 0;
+        _conformParamsDirty = true;
+
+        ApplyTargetManipulationState();
+        UpdateLiveConformIfNeeded(force: true);
+        SetStatus("リアルタイム片面めり込み連動を開始しました。SceneView で相手メッシュを動かして形を調整し、「確定」を押してください。", MessageType.Info);
+    }
+
+    public void CommitLiveConform()
+    {
+        if (!_liveConformActive) return;
+
+        // 最新の相手メッシュ位置で確実に最終評価
+        UpdateLiveConformIfNeeded(force: true);
+        if (!_liveConformActive) return;
+
+        Vector3[] before = _liveConformBaseDeltas;
+        int affected = _lastConformAffectedCount;
+
+        _liveConformActive = false;
+        _conformManipulateTarget = false;
+        _liveConformBaseDeltas = null;
+        _liveConformBaseClusterPos = null;
+        _liveConformBaseClusterNorm = null;
+        _lastConformHitClusters.Clear();
+
+        if (before != null && _localDeltas != null && before.Length == _localDeltas.Length)
+        {
+            PushDeltaDiffStep("片面めり込み変形", before, _localDeltas);
+        }
+
+        SetUnsavedEdits(HasAnyDeltas());
+        if (_editModeActive)
+        {
+            HideUnityTools();
+            ApplyPreviewMesh();
+        }
+
+        SetStatus($"片面めり込み変形を確定しました（接触クラスタ: {affected:N0} 個・Ctrl+Z で元に戻せます）。", MessageType.Info);
+        Repaint();
+        SceneView.RepaintAll();
+    }
+
+    public void DeactivateLiveConform(bool restoreBase)
+    {
+        if (!_liveConformActive) return;
+
+        if (restoreBase && _liveConformBaseDeltas != null && _localDeltas != null && _liveConformBaseDeltas.Length == _localDeltas.Length)
+        {
+            Array.Copy(_liveConformBaseDeltas, _localDeltas, _localDeltas.Length);
+        }
+
+        _liveConformActive = false;
+        _conformManipulateTarget = false;
+        _liveConformBaseDeltas = null;
+        _liveConformBaseClusterPos = null;
+        _liveConformBaseClusterNorm = null;
+        _lastConformHitClusters.Clear();
+        _lastConformAffectedCount = 0;
+
+        if (restoreBase)
+        {
+            SyncUnsavedState();
+            if (_editModeActive && _activeSMR != null && _originalSharedMesh != null && _isMeshReadable && !_isTargetPersistentAsset)
+            {
+                HideUnityTools();
+                ApplyPreviewMesh();
+            }
+            SetStatus("リアルタイム片面めり込み連動をキャンセルし、連動前の状態に戻しました。", MessageType.Info);
+        }
+        else if (_editModeActive)
+        {
+            HideUnityTools();
+        }
+
+        Repaint();
+        SceneView.RepaintAll();
+    }
+
+    private void UpdateLiveConformIfNeeded(bool force)
+    {
+        if (!_liveConformActive || !_editModeActive) return;
+
+        if (!ValidateConformTarget(out string err))
+        {
+            DeactivateLiveConform(restoreBase: true);
+            if (!string.IsNullOrEmpty(err)) SetStatus(err, MessageType.Warning);
+            return;
+        }
+
+        if (_liveConformBaseDeltas == null || _liveConformBaseClusterPos == null || _liveConformBaseClusterNorm == null ||
+            _localDeltas == null || _liveConformBaseDeltas.Length != _localDeltas.Length ||
+            _topology == null || _liveConformBaseClusterPos.Length != _topology.ClusterCount)
+        {
+            DeactivateLiveConform(restoreBase: false);
+            return;
+        }
+
+        if (_conformBvh == null)
+            _conformBvh = new BSEditTargetMeshBVH();
+
+        int sig = _conformBvh.ComputeRendererSignature(_conformTargetRenderer);
+        bool bvhRebuilt = false;
+        if (sig != _lastColliderSignature || !_conformBvh.IsValid)
+        {
+            if (!_conformBvh.RebuildFromRenderer(_conformTargetRenderer, out string buildErr))
+            {
+                SetStatus(buildErr, MessageType.Error);
+                return;
+            }
+            _lastColliderSignature = sig;
+            bvhRebuilt = true;
+        }
+
+        if (!force && !bvhRebuilt && !_conformParamsDirty)
+            return;
+        _conformParamsDirty = false;
+
+        // ベース状態から毎回クリーンに再計算（蓄積ドリフト・戻し残りを完全防止）
+        Array.Copy(_liveConformBaseDeltas, _localDeltas, _localDeltas.Length);
+
+        var moves = ComputeConformWorldMoves(_liveConformBaseClusterPos, _liveConformBaseClusterNorm, _conformBvh, _lastConformHitClusters);
+        _lastConformAffectedCount = _lastConformHitClusters.Count;
+
+        if (moves.Count > 0)
+        {
+            ApplyClusterWorldMovesWithMirror(moves);
+        }
+
+        SetUnsavedEdits(HasAnyDeltas());
+        ApplyPreviewMesh();
+        Repaint();
+    }
+
+    public int ApplyOneSidedConformOnce()
+    {
+        if (!ValidateConformTarget(out string err))
+        {
+            SetStatus(string.IsNullOrEmpty(err) ? "相手メッシュを指定してください。" : err, MessageType.Error);
+            return 0;
+        }
+
+        if (_activeSMR == null || _originalSharedMesh == null || _topology == null || _skinning == null || !_isMeshReadable || _isTargetPersistentAsset)
+            return 0;
+
+        if (_liveConformActive)
+        {
+            CommitLiveConform();
+            return _lastConformAffectedCount;
+        }
+
+        if (!_editModeActive)
+        {
+            StartEditMode();
+            if (!_editModeActive) return 0;
+        }
+
+        CancelActiveInteractions();
+        _skinning.RefreshIfTransformChanged();
+        _skinning.UpdateWorldPositions();
+
+        if (_conformBvh == null)
+            _conformBvh = new BSEditTargetMeshBVH();
+
+        if (!_conformBvh.RebuildFromRenderer(_conformTargetRenderer, out string buildErr))
+        {
+            SetStatus(buildErr, MessageType.Error);
+            return 0;
+        }
+        _lastColliderSignature = _conformBvh.ComputeRendererSignature(_conformTargetRenderer);
+
+        Vector3[] basePos = _skinning.SnapshotClusterWorldPositions();
+        Vector3[] baseNorm = _skinning.SnapshotClusterWorldNormals();
+
+        var hitClusters = new HashSet<int>();
+        var moves = ComputeConformWorldMoves(basePos, baseNorm, _conformBvh, hitClusters);
+        _lastConformAffectedCount = hitClusters.Count;
+
+        if (moves.Count == 0)
+        {
+            SetStatus("片面からのめり込みが検出されませんでした。相手メッシュの位置・めり込み方向・最大深度・法線反転設定を確認してください。", MessageType.Warning);
+            return 0;
+        }
+
+        BeginDeformTransaction("片面めり込み変形");
+        ApplyClusterWorldMovesWithMirror(moves);
+        CommitDeformTransaction();
+
+        SetUnsavedEdits(true);
+        ApplyPreviewMesh();
+        Repaint();
+        SceneView.RepaintAll();
+
+        SetStatus($"片面めり込み変形を適用しました（接触クラスタ: {hitClusters.Count:N0} 個 / 周辺追従含む: {moves.Count:N0} 個・Ctrl+Z で元に戻せます）。", MessageType.Info);
+        return hitClusters.Count;
+    }
+
+    private Dictionary<int, (Vector3 rawWorldMove, float weight)> ComputeConformWorldMoves(
+        Vector3[] baseClusterPos,
+        Vector3[] baseClusterNorm,
+        BSEditTargetMeshBVH bvh,
+        HashSet<int> outHitClusters)
+    {
+        outHitClusters.Clear();
+        var result = new Dictionary<int, (Vector3 rawWorldMove, float weight)>();
+        if (bvh == null || !bvh.IsValid || _topology == null || baseClusterPos == null || baseClusterNorm == null)
+            return result;
+
+        int clusterCount = _topology.ClusterCount;
+        float maxDepth = Mathf.Max(0.001f, _conformMaxDepth);
+        float offset = _conformSurfaceOffset;
+        float strength = Mathf.Clamp01(_conformStrength);
+        if (strength <= 1e-5f) return result;
+
+        bool filterSelected = _conformSelectedOnly && _selectedClusters.Count > 0;
+        bool indentMode = _conformDirectionMode == ConformDirectionMode.IndentFromFront;
+        bool useRaycast = _conformProjectionMode == ConformProjectionMode.OneSidedRaycast;
+        bool flipColliderNormal = _conformFlipColliderNormal;
+
+        // BVH ルート AABB による高速事前棄却
+        Bounds expandedBounds = bvh.RootBounds;
+        float pad = maxDepth + Mathf.Abs(offset) + 0.01f;
+        expandedBounds.Expand(new Vector3(pad * 2f, pad * 2f, pad * 2f));
+
+        var hitMoves = new Dictionary<int, Vector3>();
+
+        for (int c = 0; c < clusterCount; c++)
+        {
+            if (filterSelected && !_selectedClusters.Contains(c)) continue;
+
+            Vector3 p = baseClusterPos[c];
+            if (!expandedBounds.Contains(p)) continue;
+
+            Vector3 nA = baseClusterNorm[c];
+            if (nA.sqrMagnitude < 1e-12f) continue;
+            nA.Normalize();
+
+            if (useRaycast)
+            {
+                // 凹ませ（表側からめり込み）: -nA 方向へレイを飛ばして相手メッシュの裏側（出口面）を検出
+                // 押し出し（裏側から突き抜け）: +nA 方向へレイを飛ばして相手メッシュの表側（出口面）を検出
+                Vector3 dir = indentMode ? -nA : nA;
+                bool matched = false;
+                Vector3 hitPoint = Vector3.zero;
+                Vector3 hitSmoothN = dir;
+
+                // Step 1: 頂点 P 自身から dir 方向へレイ（薄いメッシュでも反対面に邪魔されず確実検出）
+                if (bvh.RaycastFirstHit(p, dir, maxDepth, flipColliderNormal, out Vector3 hp1, out Vector3 faceN1, out Vector3 smoothN1, out float dist1))
+                {
+                    if (Vector3.Dot(dir, faceN1) > 0.01f)
+                    {
+                        matched = true;
+                        hitPoint = hp1;
+                        hitSmoothN = Vector3.Dot(smoothN1, dir) > 0.05f ? smoothN1 : dir;
+                    }
+                }
+
+                // Step 2: まだ直接めり込んでいないが正のオフセットマージン内に入っている近接面を検出
+                if (!matched && offset > 1e-5f)
+                {
+                    if (bvh.RaycastFirstHit(p, -dir, offset, flipColliderNormal, out Vector3 hp2, out Vector3 faceN2, out Vector3 smoothN2, out float dist2))
+                    {
+                        if (Vector3.Dot(dir, faceN2) > 0.01f)
+                        {
+                            matched = true;
+                            hitPoint = hp2;
+                            hitSmoothN = Vector3.Dot(smoothN2, dir) > 0.05f ? smoothN2 : dir;
+                        }
+                    }
+                }
+
+                if (matched)
+                {
+                    Vector3 targetPos = hitPoint + hitSmoothN * offset;
+                    Vector3 move = targetPos - p;
+                    // 片面方向への移動のみ許可（後ろ側へ引き戻す誤変形を防止）
+                    if (Vector3.Dot(move, dir) > 1e-6f)
+                    {
+                        hitMoves[c] = move;
+                        outHitClusters.Add(c);
+                    }
+                }
+            }
+            else
+            {
+                // 最近接表面（角度重み付き擬似法線による厳密な内外符号付き距離 + 片面法線フィルタ）
+                float queryRadius = Mathf.Max(maxDepth, Mathf.Abs(offset)) + 0.005f;
+                if (bvh.QueryClosestPoint(p, queryRadius, flipColliderNormal, out Vector3 q, out Vector3 pseudoN, out Vector3 smoothN, out float signedDist))
+                {
+                    if (signedDist < offset && signedDist >= -maxDepth)
+                    {
+                        // 片面フィルタ：
+                        // IndentFromFront: 相手表面が編集メッシュの表側に向き合って押し込んでいる側のみ (nA・pseudoN < 0.15)
+                        // PushOutToSurface: 編集メッシュの表側が相手表面を覆っている側のみ (nA・pseudoN > -0.15)
+                        float align = Vector3.Dot(nA, pseudoN);
+                        bool sideOk = indentMode ? (align < 0.15f) : (align > -0.15f);
+                        if (sideOk)
+                        {
+                            Vector3 pushN = Vector3.Dot(smoothN, pseudoN) > 0.1f ? smoothN : pseudoN;
+                            Vector3 targetPos = q + pushN * offset;
+                            Vector3 move = targetPos - p;
+                            if (move.sqrMagnitude > 1e-12f)
+                            {
+                                hitMoves[c] = move;
+                                outHitClusters.Add(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (hitMoves.Count == 0)
+            return result;
+
+        // 周辺なじませ（境界からトポロジー測地線距離で滑らかに減衰追従）
+        var combinedMoves = new Dictionary<int, Vector3>(hitMoves);
+        var falloffClusters = new HashSet<int>();
+
+        if (_conformFalloffRadius > 1e-4f)
+        {
+            float radius = _conformFalloffRadius;
+            var distMap = new Dictionary<int, float>(hitMoves.Count * 2);
+            var sourceMoveMap = new Dictionary<int, Vector3>(hitMoves.Count * 2);
+            var pq = new SortedSet<(float dist, int cluster)>(
+                Comparer<(float, int)>.Create((a, b) => a.Item1 != b.Item1 ? a.Item1.CompareTo(b.Item1) : a.Item2.CompareTo(b.Item2)));
+
+            foreach (var kvp in hitMoves)
+            {
+                int c = kvp.Key;
+                distMap[c] = 0f;
+                sourceMoveMap[c] = kvp.Value;
+                pq.Add((0f, c));
+            }
+
+            while (pq.Count > 0)
+            {
+                var cur = pq.Min;
+                pq.Remove(cur);
+
+                float d = cur.dist;
+                int u = cur.cluster;
+                if (d >= radius) continue;
+
+                Vector3 uPos = baseClusterPos[u];
+                Vector3 srcMove = sourceMoveMap[u];
+                var neighbors = _topology.ClusterNeighbors[u];
+
+                foreach (int v in neighbors)
+                {
+                    if (hitMoves.ContainsKey(v)) continue;
+                    if (filterSelected && !_selectedClusters.Contains(v)) continue;
+
+                    float edgeLen = Vector3.Distance(uPos, baseClusterPos[v]);
+                    float nd = d + edgeLen;
+                    if (nd >= radius) continue;
+
+                    if (!distMap.TryGetValue(v, out float oldDist) || nd < oldDist)
+                    {
+                        if (distMap.ContainsKey(v)) pq.Remove((oldDist, v));
+                        distMap[v] = nd;
+                        sourceMoveMap[v] = srcMove;
+                        pq.Add((nd, v));
+                    }
+                }
+            }
+
+            foreach (var kvp in distMap)
+            {
+                int c = kvp.Key;
+                if (hitMoves.ContainsKey(c)) continue;
+                float w = EvaluateFalloff(kvp.Value / radius, FalloffType.Smooth);
+                if (w > 1e-4f)
+                {
+                    combinedMoves[c] = sourceMoveMap[c] * w;
+                    falloffClusters.Add(c);
+                }
+            }
+        }
+
+        // 境界スムーズ（接触内部の形はそのまま保ち、周辺追従帯＆接触リムのみ滑らかに均す）
+        if (_conformSmoothIterations > 0 && combinedMoves.Count > 0)
+        {
+            var rimHitClusters = new HashSet<int>();
+            foreach (int c in hitMoves.Keys)
+            {
+                foreach (int n in _topology.ClusterNeighbors[c])
+                {
+                    if (!hitMoves.ContainsKey(n))
+                    {
+                        rimHitClusters.Add(c);
+                        break;
+                    }
+                }
+            }
+
+            var smoothTargets = new HashSet<int>(falloffClusters);
+            smoothTargets.UnionWith(rimHitClusters);
+
+            if (smoothTargets.Count > 0)
+            {
+                var scratch = new Dictionary<int, Vector3>(smoothTargets.Count);
+                for (int iter = 0; iter < _conformSmoothIterations; iter++)
+                {
+                    scratch.Clear();
+                    foreach (int c in smoothTargets)
+                    {
+                        var neighbors = _topology.ClusterNeighbors[c];
+                        if (neighbors.Count == 0) continue;
+
+                        Vector3 sum = Vector3.zero;
+                        foreach (int n in neighbors)
+                        {
+                            if (combinedMoves.TryGetValue(n, out Vector3 nm))
+                                sum += nm;
+                        }
+                        Vector3 avg = sum / neighbors.Count;
+                        float blend = rimHitClusters.Contains(c) ? 0.30f : 0.55f;
+                        scratch[c] = Vector3.Lerp(combinedMoves[c], avg, blend);
+                    }
+
+                    foreach (var kvp in scratch)
+                    {
+                        combinedMoves[kvp.Key] = kvp.Value;
+                    }
+                }
+            }
+        }
+
+        foreach (var kvp in combinedMoves)
+        {
+            if (kvp.Value.sqrMagnitude > 1e-12f)
+            {
+                result[kvp.Key] = (kvp.Value, strength);
+            }
+        }
+
+        return result;
     }
 
     // ─────────────────────────────────────────────────────────
@@ -3000,10 +4513,11 @@ public class BlendshapeMeshEditor : EditorWindow
     private void SelectAll()
     {
         if (_topology == null) return;
-        Undo.RecordObject(this, "Select All");
+        BeginSelectionTransaction("全選択");
         _selectedClusters.Clear();
         for (int i = 0; i < _topology.ClusterCount; i++) _selectedClusters.Add(i);
         SyncSelectionToStorage();
+        CommitSelectionTransaction();
         SceneView.RepaintAll();
         Repaint();
     }
@@ -3011,9 +4525,10 @@ public class BlendshapeMeshEditor : EditorWindow
     private void ClearSelection()
     {
         if (_selectedClusters.Count == 0) return;
-        Undo.RecordObject(this, "Clear Selection");
+        BeginSelectionTransaction("選択解除");
         _selectedClusters.Clear();
         SyncSelectionToStorage();
+        CommitSelectionTransaction();
         SceneView.RepaintAll();
         Repaint();
     }
@@ -3021,13 +4536,14 @@ public class BlendshapeMeshEditor : EditorWindow
     private void InvertSelection()
     {
         if (_topology == null) return;
-        Undo.RecordObject(this, "Invert Selection");
+        BeginSelectionTransaction("選択反転");
         for (int i = 0; i < _topology.ClusterCount; i++)
         {
             if (!_selectedClusters.Remove(i))
                 _selectedClusters.Add(i);
         }
         SyncSelectionToStorage();
+        CommitSelectionTransaction();
         SceneView.RepaintAll();
         Repaint();
     }
@@ -3035,7 +4551,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void GrowSelection()
     {
         if (_topology == null || _selectedClusters.Count == 0) return;
-        Undo.RecordObject(this, "Grow Selection");
+        BeginSelectionTransaction("選択拡大");
         var next = new HashSet<int>(_selectedClusters);
         foreach (int c in _selectedClusters)
         {
@@ -3045,6 +4561,7 @@ public class BlendshapeMeshEditor : EditorWindow
         _selectedClusters.Clear();
         _selectedClusters.UnionWith(next);
         SyncSelectionToStorage();
+        CommitSelectionTransaction();
         SceneView.RepaintAll();
         Repaint();
     }
@@ -3052,7 +4569,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void ShrinkSelection()
     {
         if (_topology == null || _selectedClusters.Count == 0) return;
-        Undo.RecordObject(this, "Shrink Selection");
+        BeginSelectionTransaction("選択縮小");
         var next = new HashSet<int>(_selectedClusters);
         foreach (int c in _selectedClusters)
         {
@@ -3068,6 +4585,7 @@ public class BlendshapeMeshEditor : EditorWindow
         _selectedClusters.Clear();
         _selectedClusters.UnionWith(next);
         SyncSelectionToStorage();
+        CommitSelectionTransaction();
         SceneView.RepaintAll();
         Repaint();
     }
@@ -3075,7 +4593,7 @@ public class BlendshapeMeshEditor : EditorWindow
     private void SelectIslandByCluster(int clusterId, bool removeMode)
     {
         if (_topology == null || clusterId < 0 || clusterId >= _topology.ClusterToIsland.Length) return;
-        Undo.RecordObject(this, "Select Island");
+        BeginSelectionTransaction("アイランド選択");
         int islandId = _topology.ClusterToIsland[clusterId];
         var island = _topology.Islands[islandId];
         if (removeMode)
@@ -3083,6 +4601,7 @@ public class BlendshapeMeshEditor : EditorWindow
         else
             _selectedClusters.UnionWith(island);
         SyncSelectionToStorage();
+        CommitSelectionTransaction();
         SceneView.RepaintAll();
         Repaint();
     }
@@ -3262,8 +4781,28 @@ public class BlendshapeMeshEditor : EditorWindow
             GL.PopMatrix();
         }
 
+        // 2b. リアルタイムめり込み接触クラスタ（マゼンタ色）
+        if (_liveConformActive && _lastConformHitClusters.Count > 0)
+        {
+            _overlayAlwaysMat.SetPass(0);
+            GL.PushMatrix();
+            GL.Begin(GL.LINES);
+            GL.Color(new Color(1.0f, 0.25f, 0.85f, 0.90f));
+            foreach (int c in _lastConformHitClusters)
+            {
+                if (c < 0 || c >= _topology.ClusterCount) continue;
+                Vector3 p = _skinning.GetClusterWorldPosition(c);
+                float s = Mathf.Clamp(HandleUtility.GetHandleSize(p) * 0.022f, 0.001f, 0.018f);
+                GL.Vertex(p - Vector3.right * s); GL.Vertex(p + Vector3.right * s);
+                GL.Vertex(p - Vector3.up * s); GL.Vertex(p + Vector3.up * s);
+                GL.Vertex(p - Vector3.forward * s); GL.Vertex(p + Vector3.forward * s);
+            }
+            GL.End();
+            GL.PopMatrix();
+        }
+
         // 3. ホバー中のクラスタ（黄色）
-        if (_hoveredClusterId >= 0 && _hoveredClusterId < _topology.ClusterCount)
+        if (!_liveConformActive && _hoveredClusterId >= 0 && _hoveredClusterId < _topology.ClusterCount)
         {
             _overlayAlwaysMat.SetPass(0);
             GL.PushMatrix();
@@ -3354,6 +4893,11 @@ public class BlendshapeMeshEditor : EditorWindow
 
     private bool BakeAndSaveMesh()
     {
+        if (_liveConformActive)
+        {
+            CommitLiveConform();
+        }
+
         if (_activeSMR == null || _originalSharedMesh == null || !_isMeshReadable)
         {
             SetStatus("保存対象の SkinnedMeshRenderer または読み取り可能な Mesh が見つかりません。", MessageType.Error);
@@ -4385,6 +5929,15 @@ public class BSEditSkinning : IDisposable
         return arr;
     }
 
+    public Vector3[] SnapshotClusterWorldNormals()
+    {
+        int count = _topology.ClusterCount;
+        var arr = new Vector3[count];
+        for (int c = 0; c < count; c++)
+            arr[c] = GetClusterWorldNormal(c);
+        return arr;
+    }
+
     public Vector3 GetVertexWorldPosition(int vIdx)
     {
         return _bakedWorldVertices[vIdx];
@@ -4520,6 +6073,855 @@ public class BSEditSkinning : IDisposable
         }
 
         return false;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  軽量 Undo カーソルプロキシ（Unity ネイティブ Ctrl+Z / Ctrl+Y 連動用）
+// ─────────────────────────────────────────────────────────────
+
+internal sealed class BSEditUndoProxy : ScriptableObject
+{
+    public int Cursor;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  ターゲットメッシュ片面めり込み判定用 BVH（レイキャスト ＆ 擬似法線最近接面）
+// ─────────────────────────────────────────────────────────────
+
+public class BSEditTargetMeshBVH : IDisposable
+{
+    private struct BvhNode
+    {
+        public Vector3 BoundsMin;
+        public Vector3 BoundsMax;
+        public int LeftOrFirst;
+        public int RightChild;
+        public int Count; // > 0 なら葉ノード
+    }
+
+    private Mesh _bakeMesh;
+    private Vector3[] _v0 = Array.Empty<Vector3>();
+    private Vector3[] _v1 = Array.Empty<Vector3>();
+    private Vector3[] _v2 = Array.Empty<Vector3>();
+    private Vector3[] _triNormals = Array.Empty<Vector3>();
+    private Vector3[] _vn0 = Array.Empty<Vector3>();
+    private Vector3[] _vn1 = Array.Empty<Vector3>();
+    private Vector3[] _vn2 = Array.Empty<Vector3>();
+    private Vector3[] _en01 = Array.Empty<Vector3>();
+    private Vector3[] _en12 = Array.Empty<Vector3>();
+    private Vector3[] _en20 = Array.Empty<Vector3>();
+    private Vector3[] _triMin = Array.Empty<Vector3>();
+    private Vector3[] _triMax = Array.Empty<Vector3>();
+    private Vector3[] _triCentroids = Array.Empty<Vector3>();
+    private int[] _triIndices = Array.Empty<int>();
+    private readonly List<BvhNode> _nodes = new List<BvhNode>();
+    private readonly int[] _queryStack = new int[128];
+
+    public bool IsValid => _nodes.Count > 0 && _v0.Length > 0;
+    public int TriangleCount => _v0.Length;
+    public Bounds RootBounds { get; private set; }
+
+    public void Dispose()
+    {
+        if (_bakeMesh != null)
+        {
+            UnityEngine.Object.DestroyImmediate(_bakeMesh);
+            _bakeMesh = null;
+        }
+        _nodes.Clear();
+        _v0 = Array.Empty<Vector3>();
+        _v1 = Array.Empty<Vector3>();
+        _v2 = Array.Empty<Vector3>();
+    }
+
+    public int ComputeRendererSignature(Renderer renderer)
+    {
+        if (renderer == null) return 0;
+        unchecked
+        {
+            int hash = 17;
+            hash = hash * 31 + renderer.GetInstanceID();
+            hash = HashMatrix(hash, renderer.transform.localToWorldMatrix);
+
+            if (renderer is SkinnedMeshRenderer smr)
+            {
+                Mesh sm = smr.sharedMesh;
+                hash = hash * 31 + (sm != null ? sm.GetInstanceID() : 0);
+                if (sm != null)
+                {
+                    int bsCount = sm.blendShapeCount;
+                    for (int i = 0; i < bsCount; i++)
+                    {
+                        hash = hash * 31 + Mathf.RoundToInt(smr.GetBlendShapeWeight(i) * 100f);
+                    }
+                }
+                if (smr.rootBone != null)
+                    hash = HashMatrix(hash, smr.rootBone.localToWorldMatrix);
+
+                var bones = smr.bones;
+                if (bones != null)
+                {
+                    hash = hash * 31 + bones.Length;
+                    for (int i = 0; i < bones.Length; i++)
+                    {
+                        Transform b = bones[i];
+                        if (b == null) continue;
+                        hash = HashVec3(hash, b.position);
+                        hash = HashQuat(hash, b.rotation);
+                        hash = HashVec3(hash, b.lossyScale);
+                    }
+                }
+            }
+            else if (renderer is MeshRenderer)
+            {
+                var mf = renderer.GetComponent<MeshFilter>();
+                Mesh m = mf != null ? mf.sharedMesh : null;
+                hash = hash * 31 + (m != null ? m.GetInstanceID() : 0);
+            }
+
+            return hash == 0 ? 1 : hash;
+        }
+    }
+
+    private static int HashMatrix(int h, Matrix4x4 m)
+    {
+        unchecked
+        {
+            for (int i = 0; i < 16; i++)
+                h = h * 31 + Mathf.RoundToInt(m[i] * 10000f);
+            return h;
+        }
+    }
+
+    private static int HashVec3(int h, Vector3 v)
+    {
+        unchecked
+        {
+            h = h * 31 + Mathf.RoundToInt(v.x * 10000f);
+            h = h * 31 + Mathf.RoundToInt(v.y * 10000f);
+            h = h * 31 + Mathf.RoundToInt(v.z * 10000f);
+            return h;
+        }
+    }
+
+    private static int HashQuat(int h, Quaternion q)
+    {
+        unchecked
+        {
+            h = h * 31 + Mathf.RoundToInt(q.x * 10000f);
+            h = h * 31 + Mathf.RoundToInt(q.y * 10000f);
+            h = h * 31 + Mathf.RoundToInt(q.z * 10000f);
+            h = h * 31 + Mathf.RoundToInt(q.w * 10000f);
+            return h;
+        }
+    }
+
+    public bool RebuildFromRenderer(Renderer renderer, out string error)
+    {
+        error = "";
+        _nodes.Clear();
+        _v0 = Array.Empty<Vector3>();
+        _v1 = Array.Empty<Vector3>();
+        _v2 = Array.Empty<Vector3>();
+
+        if (renderer == null)
+        {
+            error = "相手メッシュの Renderer が無効です。";
+            return false;
+        }
+
+        Mesh sourceMesh = null;
+        Matrix4x4 toWorld = Matrix4x4.identity;
+        bool flipWinding = false;
+
+        if (renderer is SkinnedMeshRenderer smr)
+        {
+            Mesh shared = smr.sharedMesh;
+            if (shared == null || shared.vertexCount == 0)
+            {
+                error = "相手 SkinnedMeshRenderer の Mesh が空です。";
+                return false;
+            }
+
+            if (_bakeMesh == null)
+            {
+                _bakeMesh = new Mesh
+                {
+                    name = "BSEdit_ConformColliderBaked",
+                    hideFlags = HideFlags.HideAndDontSave
+                };
+            }
+
+            smr.BakeMesh(_bakeMesh, false);
+            sourceMesh = _bakeMesh;
+
+            var bpv = shared.GetBonesPerVertex();
+            bool hasBones = smr.bones != null && smr.bones.Length > 0 &&
+                            shared.bindposes != null && shared.bindposes.Length > 0 &&
+                            ((bpv.IsCreated && bpv.Length == shared.vertexCount && shared.GetAllBoneWeights().Length > 0) ||
+                             (shared.boneWeights != null && shared.boneWeights.Length == shared.vertexCount));
+
+            if (hasBones)
+            {
+                toWorld = Matrix4x4.TRS(smr.transform.position, smr.transform.rotation, Vector3.one);
+                Transform refT = smr.rootBone != null ? smr.rootBone : smr.transform;
+                flipWinding = refT.localToWorldMatrix.determinant < 0f;
+            }
+            else
+            {
+                toWorld = smr.transform.localToWorldMatrix;
+                flipWinding = toWorld.determinant < 0f;
+            }
+        }
+        else if (renderer is MeshRenderer)
+        {
+            var mf = renderer.GetComponent<MeshFilter>();
+            if (mf == null || mf.sharedMesh == null || mf.sharedMesh.vertexCount == 0)
+            {
+                error = "相手 MeshRenderer の Mesh が空です。";
+                return false;
+            }
+            if (!mf.sharedMesh.isReadable)
+            {
+                error = $"相手メッシュ「{mf.sharedMesh.name}」の Read/Write Enabled が OFF です。";
+                return false;
+            }
+            sourceMesh = mf.sharedMesh;
+            toWorld = mf.transform.localToWorldMatrix;
+            flipWinding = toWorld.determinant < 0f;
+        }
+        else
+        {
+            error = "対応していない Renderer 型です。";
+            return false;
+        }
+
+        Vector3[] srcVerts = sourceMesh.vertices;
+        if (srcVerts == null || srcVerts.Length == 0)
+        {
+            error = "相手メッシュの頂点データを読み取れませんでした。";
+            return false;
+        }
+
+        int vc = srcVerts.Length;
+        var worldVerts = new Vector3[vc];
+        Vector3 totalMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 totalMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+
+        for (int i = 0; i < vc; i++)
+        {
+            Vector3 wp = toWorld.MultiplyPoint3x4(srcVerts[i]);
+            worldVerts[i] = wp;
+            if (wp.x < totalMin.x) totalMin.x = wp.x;
+            if (wp.y < totalMin.y) totalMin.y = wp.y;
+            if (wp.z < totalMin.z) totalMin.z = wp.z;
+            if (wp.x > totalMax.x) totalMax.x = wp.x;
+            if (wp.y > totalMax.y) totalMax.y = wp.y;
+            if (wp.z > totalMax.z) totalMax.z = wp.z;
+        }
+
+        // 三角形を抽出（負スケール時は巻き方向を反転して法線を常に外向きに統一）
+        var rawA = new List<int>();
+        var rawB = new List<int>();
+        var rawC = new List<int>();
+        int subCount = sourceMesh.subMeshCount;
+
+        for (int s = 0; s < subCount; s++)
+        {
+            if (sourceMesh.GetTopology(s) != MeshTopology.Triangles) continue;
+            int[] tris = sourceMesh.GetTriangles(s);
+            for (int i = 0; i + 2 < tris.Length; i += 3)
+            {
+                int i0 = tris[i];
+                int i1 = flipWinding ? tris[i + 2] : tris[i + 1];
+                int i2 = flipWinding ? tris[i + 1] : tris[i + 2];
+                if (i0 < 0 || i0 >= vc || i1 < 0 || i1 >= vc || i2 < 0 || i2 >= vc) continue;
+
+                Vector3 p0 = worldVerts[i0];
+                Vector3 p1 = worldVerts[i1];
+                Vector3 p2 = worldVerts[i2];
+                Vector3 cross = Vector3.Cross(p1 - p0, p2 - p0);
+                if (cross.sqrMagnitude < 1e-16f) continue;
+
+                rawA.Add(i0);
+                rawB.Add(i1);
+                rawC.Add(i2);
+            }
+        }
+
+        int tc = rawA.Count;
+        if (tc == 0)
+        {
+            error = "相手メッシュに有効な三角形が存在しません。";
+            return false;
+        }
+
+        _v0 = new Vector3[tc];
+        _v1 = new Vector3[tc];
+        _v2 = new Vector3[tc];
+        _triNormals = new Vector3[tc];
+        _triMin = new Vector3[tc];
+        _triMax = new Vector3[tc];
+        _triCentroids = new Vector3[tc];
+        _triIndices = new int[tc];
+
+        // 空間ウェルドIDを構築（Cube のようなハードエッジ・UVシーム分割メッシュでも正確な角度重み付き擬似法線を算出）
+        Vector3 ext = totalMax - totalMin;
+        float maxExt = Mathf.Max(ext.x, Mathf.Max(ext.y, ext.z));
+        double invWeld = 1.0 / Mathf.Max(1e-5f, maxExt * 1e-4f);
+        var weldMap = new Dictionary<(long, long, long), int>(vc);
+        var weldedIdOfVert = new int[vc];
+        int weldedCount = 0;
+
+        for (int i = 0; i < vc; i++)
+        {
+            Vector3 p = worldVerts[i];
+            var key = ((long)Math.Round(p.x * invWeld), (long)Math.Round(p.y * invWeld), (long)Math.Round(p.z * invWeld));
+            if (!weldMap.TryGetValue(key, out int wid))
+            {
+                wid = weldedCount++;
+                weldMap[key] = wid;
+            }
+            weldedIdOfVert[i] = wid;
+        }
+
+        var vertPseudoSum = new Vector3[weldedCount];
+        var edgePseudoSum = new Dictionary<ulong, Vector3>(tc * 2);
+
+        for (int t = 0; t < tc; t++)
+        {
+            int i0 = rawA[t];
+            int i1 = rawB[t];
+            int i2 = rawC[t];
+
+            Vector3 p0 = worldVerts[i0];
+            Vector3 p1 = worldVerts[i1];
+            Vector3 p2 = worldVerts[i2];
+
+            _v0[t] = p0;
+            _v1[t] = p1;
+            _v2[t] = p2;
+
+            Vector3 e01 = p1 - p0;
+            Vector3 e02 = p2 - p0;
+            Vector3 e12 = p2 - p1;
+            Vector3 fn = Vector3.Cross(e01, e02).normalized;
+            _triNormals[t] = fn;
+
+            _triMin[t] = Vector3.Min(p0, Vector3.Min(p1, p2));
+            _triMax[t] = Vector3.Max(p0, Vector3.Max(p1, p2));
+            _triCentroids[t] = (p0 + p1 + p2) * (1f / 3f);
+            _triIndices[t] = t;
+
+            // 角度重み付き頂点擬似法線 (Bærentzen & Aanæs 2005)
+            float a0 = AngleBetween(e01, e02);
+            float a1 = AngleBetween(-e01, e12);
+            float a2 = AngleBetween(-e02, -e12);
+
+            int w0 = weldedIdOfVert[i0];
+            int w1 = weldedIdOfVert[i1];
+            int w2 = weldedIdOfVert[i2];
+            vertPseudoSum[w0] += fn * a0;
+            vertPseudoSum[w1] += fn * a1;
+            vertPseudoSum[w2] += fn * a2;
+
+            AccumulateEdgeNormal(edgePseudoSum, MakeEdgeKey(w0, w1), fn);
+            AccumulateEdgeNormal(edgePseudoSum, MakeEdgeKey(w1, w2), fn);
+            AccumulateEdgeNormal(edgePseudoSum, MakeEdgeKey(w2, w0), fn);
+        }
+
+        for (int w = 0; w < weldedCount; w++)
+        {
+            if (vertPseudoSum[w].sqrMagnitude > 1e-16f)
+                vertPseudoSum[w].Normalize();
+            else
+                vertPseudoSum[w] = Vector3.up;
+        }
+
+        _vn0 = new Vector3[tc];
+        _vn1 = new Vector3[tc];
+        _vn2 = new Vector3[tc];
+        _en01 = new Vector3[tc];
+        _en12 = new Vector3[tc];
+        _en20 = new Vector3[tc];
+
+        for (int t = 0; t < tc; t++)
+        {
+            int w0 = weldedIdOfVert[rawA[t]];
+            int w1 = weldedIdOfVert[rawB[t]];
+            int w2 = weldedIdOfVert[rawC[t]];
+            Vector3 fn = _triNormals[t];
+
+            _vn0[t] = vertPseudoSum[w0];
+            _vn1[t] = vertPseudoSum[w1];
+            _vn2[t] = vertPseudoSum[w2];
+
+            Vector3 en01 = edgePseudoSum[MakeEdgeKey(w0, w1)];
+            Vector3 en12 = edgePseudoSum[MakeEdgeKey(w1, w2)];
+            Vector3 en20 = edgePseudoSum[MakeEdgeKey(w2, w0)];
+
+            _en01[t] = en01.sqrMagnitude > 1e-16f ? en01.normalized : fn;
+            _en12[t] = en12.sqrMagnitude > 1e-16f ? en12.normalized : fn;
+            _en20[t] = en20.sqrMagnitude > 1e-16f ? en20.normalized : fn;
+        }
+
+        // フラット BVH 構築
+        _nodes.Capacity = Mathf.Max(64, tc / 2);
+        BuildNode(0, tc, 0);
+
+        if (_nodes.Count > 0)
+        {
+            var root = _nodes[0];
+            RootBounds = new Bounds((root.BoundsMin + root.BoundsMax) * 0.5f, root.BoundsMax - root.BoundsMin);
+        }
+
+        return true;
+    }
+
+    private static ulong MakeEdgeKey(int a, int b)
+    {
+        uint lo = (uint)(a < b ? a : b);
+        uint hi = (uint)(a < b ? b : a);
+        return ((ulong)lo << 32) | hi;
+    }
+
+    private static void AccumulateEdgeNormal(Dictionary<ulong, Vector3> dict, ulong key, Vector3 n)
+    {
+        if (dict.TryGetValue(key, out Vector3 cur))
+            dict[key] = cur + n;
+        else
+            dict[key] = n;
+    }
+
+    private static float AngleBetween(Vector3 a, Vector3 b)
+    {
+        float len = Mathf.Sqrt(a.sqrMagnitude * b.sqrMagnitude);
+        if (len < 1e-12f) return 0f;
+        return Mathf.Acos(Mathf.Clamp(Vector3.Dot(a, b) / len, -1f, 1f));
+    }
+
+    private int BuildNode(int start, int count, int depth)
+    {
+        int nodeIdx = _nodes.Count;
+        _nodes.Add(default);
+
+        Vector3 bMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 bMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+        Vector3 cMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 cMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+
+        for (int i = start; i < start + count; i++)
+        {
+            int ti = _triIndices[i];
+            bMin = Vector3.Min(bMin, _triMin[ti]);
+            bMax = Vector3.Max(bMax, _triMax[ti]);
+            Vector3 c = _triCentroids[ti];
+            cMin = Vector3.Min(cMin, c);
+            cMax = Vector3.Max(cMax, c);
+        }
+
+        if (count <= 8 || depth >= 44)
+        {
+            _nodes[nodeIdx] = new BvhNode
+            {
+                BoundsMin = bMin,
+                BoundsMax = bMax,
+                LeftOrFirst = start,
+                RightChild = -1,
+                Count = count
+            };
+            return nodeIdx;
+        }
+
+        Vector3 cExt = cMax - cMin;
+        int axis = 0;
+        if (cExt.y > cExt.x && cExt.y >= cExt.z) axis = 1;
+        else if (cExt.z > cExt.x && cExt.z > cExt.y) axis = 2;
+
+        float splitExtent = axis == 0 ? cExt.x : (axis == 1 ? cExt.y : cExt.z);
+        if (splitExtent < 1e-7f)
+        {
+            _nodes[nodeIdx] = new BvhNode
+            {
+                BoundsMin = bMin,
+                BoundsMax = bMax,
+                LeftOrFirst = start,
+                RightChild = -1,
+                Count = count
+            };
+            return nodeIdx;
+        }
+
+        float splitPos = 0.5f * ((axis == 0 ? (cMin.x + cMax.x) : (axis == 1 ? (cMin.y + cMax.y) : (cMin.z + cMax.z))));
+
+        int left = start;
+        int right = start + count - 1;
+        while (left <= right)
+        {
+            Vector3 cent = _triCentroids[_triIndices[left]];
+            float val = axis == 0 ? cent.x : (axis == 1 ? cent.y : cent.z);
+            if (val < splitPos)
+            {
+                left++;
+            }
+            else
+            {
+                int tmp = _triIndices[left];
+                _triIndices[left] = _triIndices[right];
+                _triIndices[right] = tmp;
+                right--;
+            }
+        }
+
+        int leftCount = left - start;
+        if (leftCount == 0 || leftCount == count)
+        {
+            leftCount = count / 2;
+        }
+
+        int leftChild = BuildNode(start, leftCount, depth + 1);
+        int rightChild = BuildNode(start + leftCount, count - leftCount, depth + 1);
+
+        _nodes[nodeIdx] = new BvhNode
+        {
+            BoundsMin = bMin,
+            BoundsMax = bMax,
+            LeftOrFirst = leftChild,
+            RightChild = rightChild,
+            Count = 0
+        };
+        return nodeIdx;
+    }
+
+    private static float SafeInv(float d)
+    {
+        return Mathf.Abs(d) > 1e-12f ? (1f / d) : (d >= 0f ? 1e12f : -1e12f);
+    }
+
+    private static bool IntersectRayAABB(Vector3 orig, Vector3 invDir, Vector3 bMin, Vector3 bMax, float maxT, out float tEnter)
+    {
+        float tx1 = (bMin.x - orig.x) * invDir.x;
+        float tx2 = (bMax.x - orig.x) * invDir.x;
+        float tmin = tx1 < tx2 ? tx1 : tx2;
+        float tmax = tx1 > tx2 ? tx1 : tx2;
+
+        float ty1 = (bMin.y - orig.y) * invDir.y;
+        float ty2 = (bMax.y - orig.y) * invDir.y;
+        float tymin = ty1 < ty2 ? ty1 : ty2;
+        float tymax = ty1 > ty2 ? ty1 : ty2;
+        if (tymin > tmin) tmin = tymin;
+        if (tymax < tmax) tmax = tymax;
+
+        float tz1 = (bMin.z - orig.z) * invDir.z;
+        float tz2 = (bMax.z - orig.z) * invDir.z;
+        float tzmin = tz1 < tz2 ? tz1 : tz2;
+        float tzmax = tz1 > tz2 ? tz1 : tz2;
+        if (tzmin > tmin) tmin = tzmin;
+        if (tzmax < tmax) tmax = tzmax;
+
+        tEnter = tmin;
+        return tmax >= 0f && tmax >= tmin && tmin <= maxT;
+    }
+
+    private static float DistanceSqPointToAABB(Vector3 p, Vector3 bMin, Vector3 bMax)
+    {
+        float dx = p.x < bMin.x ? (bMin.x - p.x) : (p.x > bMax.x ? (p.x - bMax.x) : 0f);
+        float dy = p.y < bMin.y ? (bMin.y - p.y) : (p.y > bMax.y ? (p.y - bMax.y) : 0f);
+        float dz = p.z < bMin.z ? (bMin.z - p.z) : (p.z > bMax.z ? (p.z - bMax.z) : 0f);
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    public bool RaycastFirstHit(
+        Vector3 origin,
+        Vector3 dir,
+        float maxDist,
+        bool flipNormal,
+        out Vector3 hitPoint,
+        out Vector3 hitFaceNormal,
+        out Vector3 hitSmoothNormal,
+        out float hitDist)
+    {
+        hitPoint = Vector3.zero;
+        hitFaceNormal = Vector3.up;
+        hitSmoothNormal = Vector3.up;
+        hitDist = maxDist;
+
+        if (!IsValid) return false;
+
+        Vector3 invDir = new Vector3(SafeInv(dir.x), SafeInv(dir.y), SafeInv(dir.z));
+        if (!IntersectRayAABB(origin, invDir, _nodes[0].BoundsMin, _nodes[0].BoundsMax, maxDist, out _))
+            return false;
+
+        float bestT = maxDist;
+        int bestTri = -1;
+        float bestU = 0f;
+        float bestV = 0f;
+
+        int sp = 0;
+        _queryStack[sp++] = 0;
+
+        while (sp > 0)
+        {
+            BvhNode node = _nodes[_queryStack[--sp]];
+            if (node.Count > 0)
+            {
+                int end = node.LeftOrFirst + node.Count;
+                for (int i = node.LeftOrFirst; i < end; i++)
+                {
+                    int ti = _triIndices[i];
+                    Vector3 a = _v0[ti];
+                    Vector3 e1 = _v1[ti] - a;
+                    Vector3 e2 = _v2[ti] - a;
+                    Vector3 h = Vector3.Cross(dir, e2);
+                    float det = Vector3.Dot(e1, h);
+                    if (det > -1e-9f && det < 1e-9f) continue;
+
+                    float invDet = 1f / det;
+                    Vector3 s = origin - a;
+                    float u = invDet * Vector3.Dot(s, h);
+                    if (u < -1e-5f || u > 1f + 1e-5f) continue;
+
+                    Vector3 q = Vector3.Cross(s, e1);
+                    float v = invDet * Vector3.Dot(dir, q);
+                    if (v < -1e-5f || u + v > 1f + 1e-5f) continue;
+
+                    float t = invDet * Vector3.Dot(e2, q);
+                    if (t > 1e-6f && t < bestT)
+                    {
+                        bestT = t;
+                        bestTri = ti;
+                        bestU = u;
+                        bestV = v;
+                    }
+                }
+            }
+            else
+            {
+                int lc = node.LeftOrFirst;
+                int rc = node.RightChild;
+                bool hitL = IntersectRayAABB(origin, invDir, _nodes[lc].BoundsMin, _nodes[lc].BoundsMax, bestT, out float tL);
+                bool hitR = IntersectRayAABB(origin, invDir, _nodes[rc].BoundsMin, _nodes[rc].BoundsMax, bestT, out float tR);
+
+                if (hitL && hitR)
+                {
+                    // 近い子ノードを先に処理するため、遠い方を先にプッシュ
+                    if (tL <= tR)
+                    {
+                        if (sp + 2 <= _queryStack.Length) { _queryStack[sp++] = rc; _queryStack[sp++] = lc; }
+                    }
+                    else
+                    {
+                        if (sp + 2 <= _queryStack.Length) { _queryStack[sp++] = lc; _queryStack[sp++] = rc; }
+                    }
+                }
+                else if (hitL)
+                {
+                    if (sp < _queryStack.Length) _queryStack[sp++] = lc;
+                }
+                else if (hitR)
+                {
+                    if (sp < _queryStack.Length) _queryStack[sp++] = rc;
+                }
+            }
+        }
+
+        if (bestTri < 0) return false;
+
+        float sign = flipNormal ? -1f : 1f;
+        hitDist = bestT;
+        hitPoint = origin + dir * bestT;
+        hitFaceNormal = _triNormals[bestTri] * sign;
+
+        float w0 = Mathf.Clamp01(1f - bestU - bestV);
+        float w1 = Mathf.Clamp01(bestU);
+        float w2 = Mathf.Clamp01(bestV);
+        Vector3 sn = (_vn0[bestTri] * w0 + _vn1[bestTri] * w1 + _vn2[bestTri] * w2) * sign;
+        hitSmoothNormal = sn.sqrMagnitude > 1e-12f ? sn.normalized : hitFaceNormal;
+        return true;
+    }
+
+    public bool QueryClosestPoint(
+        Vector3 point,
+        float maxDist,
+        bool flipNormal,
+        out Vector3 closestPoint,
+        out Vector3 pseudoNormal,
+        out Vector3 smoothNormal,
+        out float signedDist)
+    {
+        closestPoint = Vector3.zero;
+        pseudoNormal = Vector3.up;
+        smoothNormal = Vector3.up;
+        signedDist = maxDist;
+
+        if (!IsValid) return false;
+
+        float bestDistSq = maxDist * maxDist;
+        if (DistanceSqPointToAABB(point, _nodes[0].BoundsMin, _nodes[0].BoundsMax) > bestDistSq)
+            return false;
+
+        int bestTri = -1;
+        Vector3 bestPt = Vector3.zero;
+        int bestFeature = 6;
+        Vector3 bestBary = Vector3.zero;
+
+        int sp = 0;
+        _queryStack[sp++] = 0;
+
+        while (sp > 0)
+        {
+            BvhNode node = _nodes[_queryStack[--sp]];
+            if (node.Count > 0)
+            {
+                int end = node.LeftOrFirst + node.Count;
+                for (int i = node.LeftOrFirst; i < end; i++)
+                {
+                    int ti = _triIndices[i];
+                    if (DistanceSqPointToAABB(point, _triMin[ti], _triMax[ti]) >= bestDistSq)
+                        continue;
+
+                    Vector3 cp = ClosestPointOnTriangle(point, _v0[ti], _v1[ti], _v2[ti], out int feat, out Vector3 bary);
+                    float dSq = (point - cp).sqrMagnitude;
+                    if (dSq < bestDistSq)
+                    {
+                        bestDistSq = dSq;
+                        bestTri = ti;
+                        bestPt = cp;
+                        bestFeature = feat;
+                        bestBary = bary;
+                    }
+                }
+            }
+            else
+            {
+                int lc = node.LeftOrFirst;
+                int rc = node.RightChild;
+                float dL = DistanceSqPointToAABB(point, _nodes[lc].BoundsMin, _nodes[lc].BoundsMax);
+                float dR = DistanceSqPointToAABB(point, _nodes[rc].BoundsMin, _nodes[rc].BoundsMax);
+                bool hitL = dL < bestDistSq;
+                bool hitR = dR < bestDistSq;
+
+                if (hitL && hitR)
+                {
+                    if (dL <= dR)
+                    {
+                        if (sp + 2 <= _queryStack.Length) { _queryStack[sp++] = rc; _queryStack[sp++] = lc; }
+                    }
+                    else
+                    {
+                        if (sp + 2 <= _queryStack.Length) { _queryStack[sp++] = lc; _queryStack[sp++] = rc; }
+                    }
+                }
+                else if (hitL)
+                {
+                    if (sp < _queryStack.Length) _queryStack[sp++] = lc;
+                }
+                else if (hitR)
+                {
+                    if (sp < _queryStack.Length) _queryStack[sp++] = rc;
+                }
+            }
+        }
+
+        if (bestTri < 0) return false;
+
+        float sign = flipNormal ? -1f : 1f;
+        closestPoint = bestPt;
+
+        Vector3 pn;
+        switch (bestFeature)
+        {
+            case 0: pn = _vn0[bestTri]; break;
+            case 1: pn = _vn1[bestTri]; break;
+            case 2: pn = _vn2[bestTri]; break;
+            case 3: pn = _en01[bestTri]; break;
+            case 4: pn = _en12[bestTri]; break;
+            case 5: pn = _en20[bestTri]; break;
+            default: pn = _triNormals[bestTri]; break;
+        }
+        pseudoNormal = pn * sign;
+
+        Vector3 sn = (_vn0[bestTri] * bestBary.x + _vn1[bestTri] * bestBary.y + _vn2[bestTri] * bestBary.z) * sign;
+        smoothNormal = sn.sqrMagnitude > 1e-12f ? sn.normalized : pseudoNormal;
+
+        float dist = Mathf.Sqrt(bestDistSq);
+        float side = Vector3.Dot(point - bestPt, pseudoNormal);
+        signedDist = side >= 0f ? dist : -dist;
+        return true;
+    }
+
+    /// <summary>
+    /// Ericson (Real-Time Collision Detection Sec 5.1.5) による三角形上の最近接点と特徴分類。
+    /// feature: 0=V0, 1=V1, 2=V2, 3=Edge01, 4=Edge12, 5=Edge20, 6=Face
+    /// </summary>
+    private static Vector3 ClosestPointOnTriangle(Vector3 p, Vector3 a, Vector3 b, Vector3 c, out int feature, out Vector3 bary)
+    {
+        Vector3 ab = b - a;
+        Vector3 ac = c - a;
+        Vector3 ap = p - a;
+        float d1 = Vector3.Dot(ab, ap);
+        float d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0f && d2 <= 0f)
+        {
+            feature = 0;
+            bary = new Vector3(1f, 0f, 0f);
+            return a;
+        }
+
+        Vector3 bp = p - b;
+        float d3 = Vector3.Dot(ab, bp);
+        float d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0f && d4 <= d3)
+        {
+            feature = 1;
+            bary = new Vector3(0f, 1f, 0f);
+            return b;
+        }
+
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0f && d1 >= 0f && d3 <= 0f)
+        {
+            float v = d1 / (d1 - d3);
+            feature = 3;
+            bary = new Vector3(1f - v, v, 0f);
+            return a + v * ab;
+        }
+
+        Vector3 cp = p - c;
+        float d5 = Vector3.Dot(ab, cp);
+        float d6 = Vector3.Dot(ac, cp);
+        if (d6 >= 0f && d5 <= d6)
+        {
+            feature = 2;
+            bary = new Vector3(0f, 0f, 1f);
+            return c;
+        }
+
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0f && d2 >= 0f && d6 <= 0f)
+        {
+            float w = d2 / (d2 - d6);
+            feature = 5;
+            bary = new Vector3(1f - w, 0f, w);
+            return a + w * ac;
+        }
+
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0f && (d4 - d3) >= 0f && (d5 - d6) >= 0f)
+        {
+            float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            feature = 4;
+            bary = new Vector3(0f, 1f - w, w);
+            return b + w * (c - b);
+        }
+
+        float denom = 1f / (va + vb + vc);
+        float vFace = vb * denom;
+        float wFace = vc * denom;
+        feature = 6;
+        bary = new Vector3(1f - vFace - wFace, vFace, wFace);
+        return a + ab * vFace + ac * wFace;
     }
 }
 #endif

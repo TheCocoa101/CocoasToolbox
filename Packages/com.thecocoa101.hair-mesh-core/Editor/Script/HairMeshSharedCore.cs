@@ -1439,153 +1439,165 @@ public class HairTextureUVViewer
                     var uvs = ctx.UVs;
                     var tris = ctx.Triangles;
 
-                    Vector3 UVToGuiPoint(Vector2 uvCoord)
+                    // テクスチャ表示枠 (localTexRect) とビューポート枠 (canvasLocalRect) の交差領域で厳密にクリップする
+                    Rect canvasLocalRect = new Rect(0f, 0f, canvasRect.width, canvasRect.height);
+                    Rect uvClipRect = IntersectRect(canvasLocalRect, localTexRect);
+                    bool hasVisibleUvRect = uvClipRect.width > 0.5f && uvClipRect.height > 0.5f;
+
+                    Vector2 UVToGuiPoint2D(Vector2 uvCoord)
                     {
                         float px = localTexRect.x + uvCoord.x * localTexRect.width;
                         float py = localTexRect.y + (1f - uvCoord.y) * localTexRect.height;
-                        return new Vector3(px, py, 0f);
+                        return new Vector2(px, py);
                     }
 
-                    // 1. 全体のUVワイヤーフレーム（薄く表示・タイル外UVも0..1へ折り返して表示）
-                    if (ShowAllUVWire)
+                    if (hasVisibleUvRect)
                     {
-                        GL.Begin(GL.LINES);
-                        GL.Color(new Color(0.85f, 0.85f, 0.85f, 0.16f));
-                        for (int i = 0; i < tris.Length; i++)
+                        // 1. 全体のUVワイヤーフレーム（薄く表示・タイル外UVも0..1へ折り返して枠内クリップ）
+                        if (ShowAllUVWire)
                         {
-                            var t = tris[i];
-                            if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
-
-                            Vector2 a = uvs[t.V0];
-                            Vector2 b = uvs[t.V1];
-                            Vector2 c = uvs[t.V2];
-                            Vector2 tileShift = GetTriangleTileShift(a, b, c);
-                            Vector3 p0 = UVToGuiPoint(a - tileShift);
-                            Vector3 p1 = UVToGuiPoint(b - tileShift);
-                            Vector3 p2 = UVToGuiPoint(c - tileShift);
-
-                            GL.Vertex(p0); GL.Vertex(p1);
-                            GL.Vertex(p1); GL.Vertex(p2);
-                            GL.Vertex(p2); GL.Vertex(p0);
-                        }
-                        GL.End();
-                    }
-
-                    // 2. 選択中のアイランドのUV塗りつぶし
-                    if (ShowSelectedFill && selectedIslands != null && selectedIslands.Count > 0)
-                    {
-                        GL.Begin(GL.TRIANGLES);
-                        GL.Color(new Color(selectedColor.r, selectedColor.g, selectedColor.b, SelectedFillOpacity));
-                        foreach (int islId in selectedIslands)
-                        {
-                            if (islId < 0 || islId >= ctx.Islands.Count) continue;
-                            var isl = ctx.Islands[islId];
-                            if (subMeshFilter >= 0 && ctx.SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
-
-                            int[] gTris = isl.GlobalTriangles;
-                            for (int i = 0; i < gTris.Length; i++)
-                            {
-                                var t = tris[gTris[i]];
-                                if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
-                                Vector2 a = uvs[t.V0];
-                                Vector2 b = uvs[t.V1];
-                                Vector2 c = uvs[t.V2];
-                                Vector2 tileShift = GetTriangleTileShift(a, b, c);
-                                GL.Vertex(UVToGuiPoint(a - tileShift));
-                                GL.Vertex(UVToGuiPoint(b - tileShift));
-                                GL.Vertex(UVToGuiPoint(c - tileShift));
-                            }
-                        }
-                        GL.End();
-                    }
-
-                    // 3. 選択中のアイランドのUVワイヤーフレーム
-                    if (ShowSelectedWire && selectedIslands != null && selectedIslands.Count > 0)
-                    {
-                        GL.Begin(GL.LINES);
-                        GL.Color(new Color(selectedColor.r, selectedColor.g, selectedColor.b, 0.92f));
-                        foreach (int islId in selectedIslands)
-                        {
-                            if (islId < 0 || islId >= ctx.Islands.Count) continue;
-                            var isl = ctx.Islands[islId];
-                            if (subMeshFilter >= 0 && ctx.SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
-
-                            int[] gTris = isl.GlobalTriangles;
-                            for (int i = 0; i < gTris.Length; i++)
-                            {
-                                var t = tris[gTris[i]];
-                                if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
-                                Vector2 a = uvs[t.V0];
-                                Vector2 b = uvs[t.V1];
-                                Vector2 c = uvs[t.V2];
-                                Vector2 tileShift = GetTriangleTileShift(a, b, c);
-                                Vector3 p0 = UVToGuiPoint(a - tileShift);
-                                Vector3 p1 = UVToGuiPoint(b - tileShift);
-                                Vector3 p2 = UVToGuiPoint(c - tileShift);
-                                GL.Vertex(p0); GL.Vertex(p1);
-                                GL.Vertex(p1); GL.Vertex(p2);
-                                GL.Vertex(p2); GL.Vertex(p0);
-                            }
-                        }
-                        GL.End();
-                    }
-
-                    // 4. ホバー中のアイランドのUVハイライト
-                    if (hoveredIslandId >= 0 && hoveredIslandId < ctx.Islands.Count)
-                    {
-                        var hIsl = ctx.Islands[hoveredIslandId];
-                        if (subMeshFilter < 0 || !ctx.SplitBySubMesh || hIsl.PrimarySubMesh == subMeshFilter)
-                        {
-                            int[] gTris = hIsl.GlobalTriangles;
-
-                            GL.Begin(GL.TRIANGLES);
-                            GL.Color(new Color(hoverColor.r, hoverColor.g, hoverColor.b, 0.45f));
-                            for (int i = 0; i < gTris.Length; i++)
-                            {
-                                var t = tris[gTris[i]];
-                                if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
-                                Vector2 a = uvs[t.V0];
-                                Vector2 b = uvs[t.V1];
-                                Vector2 c = uvs[t.V2];
-                                Vector2 tileShift = GetTriangleTileShift(a, b, c);
-                                GL.Vertex(UVToGuiPoint(a - tileShift));
-                                GL.Vertex(UVToGuiPoint(b - tileShift));
-                                GL.Vertex(UVToGuiPoint(c - tileShift));
-                            }
-                            GL.End();
-
                             GL.Begin(GL.LINES);
-                            GL.Color(new Color(hoverColor.r, hoverColor.g, hoverColor.b, 1.0f));
-                            for (int i = 0; i < gTris.Length; i++)
+                            GL.Color(new Color(0.85f, 0.85f, 0.85f, 0.16f));
+                            for (int i = 0; i < tris.Length; i++)
                             {
-                                var t = tris[gTris[i]];
+                                var t = tris[i];
                                 if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+
                                 Vector2 a = uvs[t.V0];
                                 Vector2 b = uvs[t.V1];
                                 Vector2 c = uvs[t.V2];
                                 Vector2 tileShift = GetTriangleTileShift(a, b, c);
-                                Vector3 p0 = UVToGuiPoint(a - tileShift);
-                                Vector3 p1 = UVToGuiPoint(b - tileShift);
-                                Vector3 p2 = UVToGuiPoint(c - tileShift);
-                                GL.Vertex(p0); GL.Vertex(p1);
-                                GL.Vertex(p1); GL.Vertex(p2);
-                                GL.Vertex(p2); GL.Vertex(p0);
+                                Vector2 p0 = UVToGuiPoint2D(a - tileShift);
+                                Vector2 p1 = UVToGuiPoint2D(b - tileShift);
+                                Vector2 p2 = UVToGuiPoint2D(c - tileShift);
+
+                                EmitClippedLine(p0, p1, uvClipRect);
+                                EmitClippedLine(p1, p2, uvClipRect);
+                                EmitClippedLine(p2, p0, uvClipRect);
                             }
                             GL.End();
                         }
+
+                        // 2. 選択中のアイランドのUV塗りつぶし
+                        if (ShowSelectedFill && selectedIslands != null && selectedIslands.Count > 0)
+                        {
+                            GL.Begin(GL.TRIANGLES);
+                            GL.Color(new Color(selectedColor.r, selectedColor.g, selectedColor.b, SelectedFillOpacity));
+                            foreach (int islId in selectedIslands)
+                            {
+                                if (islId < 0 || islId >= ctx.Islands.Count) continue;
+                                var isl = ctx.Islands[islId];
+                                if (subMeshFilter >= 0 && ctx.SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
+
+                                int[] gTris = isl.GlobalTriangles;
+                                for (int i = 0; i < gTris.Length; i++)
+                                {
+                                    var t = tris[gTris[i]];
+                                    if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+                                    Vector2 a = uvs[t.V0];
+                                    Vector2 b = uvs[t.V1];
+                                    Vector2 c = uvs[t.V2];
+                                    Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                                    EmitClippedTriangle(
+                                        UVToGuiPoint2D(a - tileShift),
+                                        UVToGuiPoint2D(b - tileShift),
+                                        UVToGuiPoint2D(c - tileShift),
+                                        uvClipRect);
+                                }
+                            }
+                            GL.End();
+                        }
+
+                        // 3. 選択中のアイランドのUVワイヤーフレーム
+                        if (ShowSelectedWire && selectedIslands != null && selectedIslands.Count > 0)
+                        {
+                            GL.Begin(GL.LINES);
+                            GL.Color(new Color(selectedColor.r, selectedColor.g, selectedColor.b, 0.92f));
+                            foreach (int islId in selectedIslands)
+                            {
+                                if (islId < 0 || islId >= ctx.Islands.Count) continue;
+                                var isl = ctx.Islands[islId];
+                                if (subMeshFilter >= 0 && ctx.SplitBySubMesh && isl.PrimarySubMesh != subMeshFilter) continue;
+
+                                int[] gTris = isl.GlobalTriangles;
+                                for (int i = 0; i < gTris.Length; i++)
+                                {
+                                    var t = tris[gTris[i]];
+                                    if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+                                    Vector2 a = uvs[t.V0];
+                                    Vector2 b = uvs[t.V1];
+                                    Vector2 c = uvs[t.V2];
+                                    Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                                    Vector2 p0 = UVToGuiPoint2D(a - tileShift);
+                                    Vector2 p1 = UVToGuiPoint2D(b - tileShift);
+                                    Vector2 p2 = UVToGuiPoint2D(c - tileShift);
+                                    EmitClippedLine(p0, p1, uvClipRect);
+                                    EmitClippedLine(p1, p2, uvClipRect);
+                                    EmitClippedLine(p2, p0, uvClipRect);
+                                }
+                            }
+                            GL.End();
+                        }
+
+                        // 4. ホバー中のアイランドのUVハイライト
+                        if (hoveredIslandId >= 0 && hoveredIslandId < ctx.Islands.Count)
+                        {
+                            var hIsl = ctx.Islands[hoveredIslandId];
+                            if (subMeshFilter < 0 || !ctx.SplitBySubMesh || hIsl.PrimarySubMesh == subMeshFilter)
+                            {
+                                int[] gTris = hIsl.GlobalTriangles;
+
+                                GL.Begin(GL.TRIANGLES);
+                                GL.Color(new Color(hoverColor.r, hoverColor.g, hoverColor.b, 0.45f));
+                                for (int i = 0; i < gTris.Length; i++)
+                                {
+                                    var t = tris[gTris[i]];
+                                    if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+                                    Vector2 a = uvs[t.V0];
+                                    Vector2 b = uvs[t.V1];
+                                    Vector2 c = uvs[t.V2];
+                                    Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                                    EmitClippedTriangle(
+                                        UVToGuiPoint2D(a - tileShift),
+                                        UVToGuiPoint2D(b - tileShift),
+                                        UVToGuiPoint2D(c - tileShift),
+                                        uvClipRect);
+                                }
+                                GL.End();
+
+                                GL.Begin(GL.LINES);
+                                GL.Color(new Color(hoverColor.r, hoverColor.g, hoverColor.b, 1.0f));
+                                for (int i = 0; i < gTris.Length; i++)
+                                {
+                                    var t = tris[gTris[i]];
+                                    if (subMeshFilter >= 0 && t.SubMeshIndex != subMeshFilter) continue;
+                                    Vector2 a = uvs[t.V0];
+                                    Vector2 b = uvs[t.V1];
+                                    Vector2 c = uvs[t.V2];
+                                    Vector2 tileShift = GetTriangleTileShift(a, b, c);
+                                    Vector2 p0 = UVToGuiPoint2D(a - tileShift);
+                                    Vector2 p1 = UVToGuiPoint2D(b - tileShift);
+                                    Vector2 p2 = UVToGuiPoint2D(c - tileShift);
+                                    EmitClippedLine(p0, p1, uvClipRect);
+                                    EmitClippedLine(p1, p2, uvClipRect);
+                                    EmitClippedLine(p2, p0, uvClipRect);
+                                }
+                                GL.End();
+                            }
+                        }
                     }
 
-                    // 5. UV (0..1) 枠線
+                    // 5. UV (0..1) 枠線（canvasLocalRect でクリップ）
                     GL.Begin(GL.LINES);
                     GL.Color(new Color(0.5f, 0.5f, 0.5f, 0.8f));
-                    Vector3 c00 = new Vector3(localTexRect.xMin, localTexRect.yMin, 0f);
-                    Vector3 c10 = new Vector3(localTexRect.xMax, localTexRect.yMin, 0f);
-                    Vector3 c11 = new Vector3(localTexRect.xMax, localTexRect.yMax, 0f);
-                    Vector3 c01 = new Vector3(localTexRect.xMin, localTexRect.yMax, 0f);
-                    GL.Vertex(c00); GL.Vertex(c10);
-                    GL.Vertex(c10); GL.Vertex(c11);
-                    GL.Vertex(c11); GL.Vertex(c01);
-                    GL.Vertex(c01); GL.Vertex(c00);
+                    Vector2 c00 = new Vector2(localTexRect.xMin, localTexRect.yMin);
+                    Vector2 c10 = new Vector2(localTexRect.xMax, localTexRect.yMin);
+                    Vector2 c11 = new Vector2(localTexRect.xMax, localTexRect.yMax);
+                    Vector2 c01 = new Vector2(localTexRect.xMin, localTexRect.yMax);
+                    EmitClippedLine(c00, c10, canvasLocalRect);
+                    EmitClippedLine(c10, c11, canvasLocalRect);
+                    EmitClippedLine(c11, c01, canvasLocalRect);
+                    EmitClippedLine(c01, c00, canvasLocalRect);
                     GL.End();
 
                     GL.PopMatrix();
@@ -1593,6 +1605,160 @@ public class HairTextureUVViewer
             }
         }
         GUI.EndClip();
+    }
+
+    private static readonly Vector2[] s_ClipBufA = new Vector2[8];
+    private static readonly Vector2[] s_ClipBufB = new Vector2[8];
+
+    private static Rect IntersectRect(Rect a, Rect b)
+    {
+        float xMin = Mathf.Max(a.xMin, b.xMin);
+        float yMin = Mathf.Max(a.yMin, b.yMin);
+        float xMax = Mathf.Min(a.xMax, b.xMax);
+        float yMax = Mathf.Min(a.yMax, b.yMax);
+        if (xMax <= xMin || yMax <= yMin) return Rect.zero;
+        return Rect.MinMaxRect(xMin, yMin, xMax, yMax);
+    }
+
+    /// <summary>
+    /// Liang-Barsky 法で 2D 線分を rect 内に厳密クリップして GL.Vertex 出力する。
+    /// </summary>
+    private static void EmitClippedLine(Vector2 p0, Vector2 p1, Rect r)
+    {
+        float dx = p1.x - p0.x;
+        float dy = p1.y - p0.y;
+        float t0 = 0f;
+        float t1 = 1f;
+
+        if (!ClipSegmentEdge(-dx, p0.x - r.xMin, ref t0, ref t1)) return;
+        if (!ClipSegmentEdge(dx, r.xMax - p0.x, ref t0, ref t1)) return;
+        if (!ClipSegmentEdge(-dy, p0.y - r.yMin, ref t0, ref t1)) return;
+        if (!ClipSegmentEdge(dy, r.yMax - p0.y, ref t0, ref t1)) return;
+
+        GL.Vertex3(p0.x + t0 * dx, p0.y + t0 * dy, 0f);
+        GL.Vertex3(p0.x + t1 * dx, p0.y + t1 * dy, 0f);
+    }
+
+    private static bool ClipSegmentEdge(float p, float q, ref float t0, ref float t1)
+    {
+        if (Mathf.Abs(p) < 1e-8f)
+            return q >= 0f;
+        float r = q / p;
+        if (p < 0f)
+        {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+        }
+        else
+        {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Sutherland-Hodgman 法で 2D 三角形を rect 内に厳密クリップして GL.TRIANGLES 出力する（GC ゼロ）。
+    /// </summary>
+    private static void EmitClippedTriangle(Vector2 a, Vector2 b, Vector2 c, Rect r)
+    {
+        // AABB 外の高速棄却
+        float minX = Mathf.Min(a.x, Mathf.Min(b.x, c.x));
+        float maxX = Mathf.Max(a.x, Mathf.Max(b.x, c.x));
+        float minY = Mathf.Min(a.y, Mathf.Min(b.y, c.y));
+        float maxY = Mathf.Max(a.y, Mathf.Max(b.y, c.y));
+        if (maxX < r.xMin || minX > r.xMax || maxY < r.yMin || minY > r.yMax)
+            return;
+
+        // 完全内包の高速パス
+        if (minX >= r.xMin && maxX <= r.xMax && minY >= r.yMin && maxY <= r.yMax)
+        {
+            GL.Vertex3(a.x, a.y, 0f);
+            GL.Vertex3(b.x, b.y, 0f);
+            GL.Vertex3(c.x, c.y, 0f);
+            return;
+        }
+
+        s_ClipBufA[0] = a;
+        s_ClipBufA[1] = b;
+        s_ClipBufA[2] = c;
+        int count = 3;
+
+        count = ClipPolyAgainstEdge(s_ClipBufA, count, s_ClipBufB, 0, r.xMin);
+        if (count < 3) return;
+        count = ClipPolyAgainstEdge(s_ClipBufB, count, s_ClipBufA, 1, r.xMax);
+        if (count < 3) return;
+        count = ClipPolyAgainstEdge(s_ClipBufA, count, s_ClipBufB, 2, r.yMin);
+        if (count < 3) return;
+        count = ClipPolyAgainstEdge(s_ClipBufB, count, s_ClipBufA, 3, r.yMax);
+        if (count < 3) return;
+
+        Vector2 v0 = s_ClipBufA[0];
+        for (int i = 1; i < count - 1; i++)
+        {
+            Vector2 v1 = s_ClipBufA[i];
+            Vector2 v2 = s_ClipBufA[i + 1];
+            GL.Vertex3(v0.x, v0.y, 0f);
+            GL.Vertex3(v1.x, v1.y, 0f);
+            GL.Vertex3(v2.x, v2.y, 0f);
+        }
+    }
+
+    private static int ClipPolyAgainstEdge(Vector2[] src, int srcCount, Vector2[] dst, int edge, float bound)
+    {
+        int outCount = 0;
+        Vector2 prev = src[srcCount - 1];
+        bool prevIn = IsInsideEdge(prev, edge, bound);
+
+        for (int i = 0; i < srcCount; i++)
+        {
+            Vector2 curr = src[i];
+            bool currIn = IsInsideEdge(curr, edge, bound);
+
+            if (currIn)
+            {
+                if (!prevIn && outCount < dst.Length)
+                    dst[outCount++] = IntersectEdge(prev, curr, edge, bound);
+                if (outCount < dst.Length)
+                    dst[outCount++] = curr;
+            }
+            else if (prevIn && outCount < dst.Length)
+            {
+                dst[outCount++] = IntersectEdge(prev, curr, edge, bound);
+            }
+
+            prev = curr;
+            prevIn = currIn;
+        }
+
+        return outCount;
+    }
+
+    private static bool IsInsideEdge(Vector2 p, int edge, float bound)
+    {
+        switch (edge)
+        {
+            case 0: return p.x >= bound; // xMin
+            case 1: return p.x <= bound; // xMax
+            case 2: return p.y >= bound; // yMin
+            default: return p.y <= bound; // yMax
+        }
+    }
+
+    private static Vector2 IntersectEdge(Vector2 a, Vector2 b, int edge, float bound)
+    {
+        if (edge <= 1)
+        {
+            float dx = b.x - a.x;
+            float t = Mathf.Abs(dx) > 1e-8f ? (bound - a.x) / dx : 0f;
+            return new Vector2(bound, a.y + t * (b.y - a.y));
+        }
+        else
+        {
+            float dy = b.y - a.y;
+            float t = Mathf.Abs(dy) > 1e-8f ? (bound - a.y) / dy : 0f;
+            return new Vector2(a.x + t * (b.x - a.x), bound);
+        }
     }
 
     public static Vector2 GetUVTileShift(Rect uvBounds)
